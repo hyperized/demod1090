@@ -2,8 +2,7 @@
 // 1090 MHz Mode S frames, and emits them on stdout.
 //
 // This binary is currently a placeholder that prints its build identity
-// and exits. The radio + DSP pipelines land as the library matures; see
-// the README's status table.
+// and exits. The radio + DSP pipelines land as the library matures.
 package main
 
 import (
@@ -32,7 +31,7 @@ func run(args []string, stdout io.Writer) int {
 		return 0
 	}
 
-	_, _ = fmt.Fprintf(stdout, "demod1090 %s — scaffolding only; see README for status\n", version)
+	_, _ = fmt.Fprintf(stdout, "demod1090 %s — scaffolding only\n", version)
 
 	return 0
 }

@@ -65,8 +65,7 @@ const (
 // transient stub, not part of the long-term API surface.
 var errReadNotImplemented = errors.New(
 	"sdr: bulk read is not yet implemented; this build of demod1090 " +
-		"can open and initialise an RTL-SDR but cannot stream samples. " +
-		"See the README status table for current capability",
+		"can open and initialise an RTL-SDR but cannot stream samples",
 )
 
 // linuxBackend owns a usbfs file descriptor with one claimed interface.

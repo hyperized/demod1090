@@ -6,18 +6,22 @@ Pure Go RTL-SDR + 1090 MHz Mode S / ADS-B demodulator.
 
 ## Status
 
-Early scaffolding. See `Plan.MD` for the full design and milestone roadmap.
+Early. The radio side is taking shape; the DSP side is stubbed.
 
-| Milestone | Status |
-|---|---|
-| M1 — Project scaffolding | complete |
-| M2 — `sdr.Receiver` + linux/usbfs backend | complete |
-| M3 — RTL2832U init + sample rate + center freq | complete |
-| M4 — R860 tuner driver | pending |
-| M5 — Bulk read loop | pending |
-| M6 — Magnitude LUT + preamble detector | pending |
-| M7 — PPM bit demod + CRC-24 | pending |
-| M8 — Integration test with go-adsb | pending |
+- **Done**
+  - Project scaffolding (module, CI, lint, license).
+  - `sdr.Receiver` public API with functional options and typed error sentinels.
+  - Linux usbfs backend: sysfs enumeration and USB interface claim.
+  - RTL2832U register read/write primitives over `USBDEVFS_CONTROL`.
+  - RTL2832U baseband init sequence (FIR, AGC, Zero-IF, etc.).
+  - `SetSampleRate` with valid-range and gap validation.
+  - `Tuner` interface + `SetCenterFreq` delegation (interface only — no implementations yet).
+- **Pending**
+  - R820T / R860 tuner driver.
+  - Bulk-read URB ring (the actual sample stream).
+  - Magnitude LUT + 1090 MHz preamble detector.
+  - PPM bit demodulation + CRC-24 frame validation.
+  - Beast / hex frame emission CLI.
 
 ## Scope
 
