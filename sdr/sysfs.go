@@ -9,9 +9,34 @@ import (
 )
 
 // USB identifiers for RTL2832U-based dongles known to ship the R820T/R860
-// family of tuners. Sourced from osmocom rtl-sdr's known_devices table
-// (BSD-2). Naming the values rather than scattering raw hex through the
-// code keeps mnd quiet and makes adding a new clone a one-line change.
+// family of tuners. Naming the values rather than scattering raw hex
+// through the code keeps mnd quiet and makes adding a new clone a
+// one-line change.
+//
+// To verify or extend this list:
+//
+//   - lsusb shows the VID:PID of any connected dongle. Filtering by the
+//     Realtek vendor narrows the output to RTL-SDR-class hardware:
+//     lsusb -d 0bda:
+//
+//   - The same numbers live in sysfs (which is what enumerate() reads):
+//     cat /sys/bus/usb/devices/*/idVendor
+//     cat /sys/bus/usb/devices/*/idProduct
+//
+//   - udevadm walks every attribute exposed for a given /dev/bus/usb node:
+//     udevadm info --attribute-walk -n /dev/bus/usb/001/005
+//
+//   - Authoritative upstream list of supported dongles is osmocom
+//     rtl-sdr's known_devices table in src/librtlsdr.c (BSD-2):
+//     https://github.com/osmocom/rtl-sdr/blob/master/src/librtlsdr.c
+//
+//   - Vendor-ID assignments are managed by USB-IF; the Linux usb.ids
+//     database mirrors them on most distros at
+//     /var/lib/usbutils/usb.ids (also at http://www.linux-usb.org/usb.ids).
+//
+// Realtek (vendor 0x0bda) reuses 0x2832 across several DVB-T sticks;
+// rebadged dongles often ship their own VID:PID and need an explicit
+// entry here before they will enumerate.
 const (
 	realtekVendorID uint16 = 0x0bda
 

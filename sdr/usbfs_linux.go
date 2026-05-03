@@ -29,6 +29,31 @@ func defaultSysfsRoot() string { return "/sys/bus/usb/devices" }
 // encoded values is portable across linux/amd64 and linux/arm64 because
 // _IOR is computed from architecture-independent bit positions — only
 // the kernel header's symbol table varies.
+//
+// To verify or refresh these values on any Linux host:
+//
+//   - Read the macro definitions:
+//     grep 'USBDEVFS_\(CLAIM\|RELEASE\)INTERFACE' /usr/include/linux/usbdevice_fs.h
+//
+//   - Resolve the macros to numeric values by compiling a tiny program:
+//
+//     cat > /tmp/u.c <<'C'
+//     #include <linux/usbdevice_fs.h>
+//     #include <stdio.h>
+//     int main(void) {
+//     printf("claim=0x%x\nrelease=0x%x\n",
+//     USBDEVFS_CLAIMINTERFACE, USBDEVFS_RELEASEINTERFACE);
+//     }
+//     C
+//     cc /tmp/u.c -o /tmp/u && /tmp/u
+//
+//   - Reference manpage: man 2 ioctl_usbfs
+//
+//   - Upstream source (mirrored on bootlin):
+//     https://elixir.bootlin.com/linux/latest/source/include/uapi/linux/usbdevice_fs.h
+//
+// The _IOC encoding scheme that produces the actual hex values lives in
+// include/uapi/asm-generic/ioctl.h on the same kernel tree.
 const (
 	usbdevfsClaimInterface   uint = 0x8004550f
 	usbdevfsReleaseInterface uint = 0x80045510
