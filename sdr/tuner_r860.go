@@ -130,13 +130,6 @@ var ErrTunerNotPresent = errors.New(
 		"some clones ship E4000/FC0012 tuners, which need a different driver)",
 )
 
-// errR860SetFreqNotImplemented is the static placeholder while
-// the PLL math lands in a follow-up.
-var errR860SetFreqNotImplemented = errors.New(
-	"r860: SetFreq is not yet implemented; the tuner is initialised but " +
-		"cannot be retuned until the PLL synthesis path lands",
-)
-
 // errR860RegRangeOutOfBounds is the static sentinel for a writeRegisters
 // call that would walk past the tuner's 32-byte register file. Reaching
 // this is a programming error inside the driver — the I2C engine itself
@@ -147,23 +140,35 @@ var errR860RegRangeOutOfBounds = errors.New("r860: register range exceeds device
 // chip's I2C bridge. Construct one with NewR860 and pass it to
 // rtl2832u.SetCenterFreq.
 //
+// xtalHz is the host's PLL reference (the dongle's TCXO frequency
+// — typically 28.8 MHz). It's stored on the tuner because PLL
+// synthesis depends on it; threading it through the chip would
+// duplicate state without buying clarity.
+//
 // The shadow register array caches every byte we have written so
-// later read-modify-write operations (set_freq's PLL bit-banging
-// in particular) can update individual bits without re-fetching
-// state — most R860 registers are write-only on real silicon.
+// later read-modify-write operations (the PLL bit-banging in
+// SetFreq in particular) can update individual bits without
+// re-fetching state — most R860 registers are write-only on real
+// silicon.
 type R860 struct {
 	i2c    i2cTransport
+	xtalHz uint32
 	shadow [r860RegCount]uint8
 }
 
 // NewR860 detects an R820T/R860 on the chip's I2C bus and writes
 // the seed register table. The returned tuner is ready for SetFreq.
 //
+// xtalHz is the dongle's reference clock (28.8 MHz on every board
+// this driver currently targets). Pass it explicitly so a
+// hypothetical 16 MHz R828D variant can be supported by the same
+// code path without per-construction guessing.
+//
 // We treat the entire detect+init flow as a single construction
 // step so callers cannot end up holding a half-initialised tuner;
 // any error rolls the whole operation back.
-func NewR860(transport i2cTransport) (*R860, error) {
-	tuner := &R860{i2c: transport}
+func NewR860(transport i2cTransport, xtalHz uint32) (*R860, error) {
+	tuner := &R860{i2c: transport, xtalHz: xtalHz}
 
 	if err := tuner.detect(); err != nil {
 		return nil, err
@@ -180,11 +185,6 @@ func NewR860(transport i2cTransport) (*R860, error) {
 // messages, so it stays a stable, human-readable label rather than
 // something derived from a chip-ID register.
 func (*R860) Name() string { return "R860" }
-
-// SetFreq implements Tuner. The PLL synthesis path lands in a
-// follow-up; the placeholder error is wrapped as a static sentinel
-// so callers can errors.Is against it.
-func (*R860) SetFreq(_ uint32) error { return errR860SetFreqNotImplemented }
 
 // detect verifies the tuner identifies as Rafael Micro silicon.
 // Wraps the read in withRepeater so the chip's I2C bridge is open
@@ -233,20 +233,74 @@ func (t *R860) withRepeater(body func() error) (err error) {
 	return body()
 }
 
-// readRegister fetches one byte from the tuner. I2C bus reads do
-// not carry the register address, so we first write the pointer in
-// a one-byte transaction, then read one byte back.
+// readRegister fetches one byte from the tuner.
 func (t *R860) readRegister(reg uint8) (uint8, error) {
-	if err := t.i2c.i2cWrite(r860I2CAddr, []byte{reg}); err != nil {
-		return 0, fmt.Errorf("r860: write read-pointer reg=%#x: %w", reg, err)
-	}
-
 	var buf [1]byte
-	if err := t.i2c.i2cRead(r860I2CAddr, buf[:]); err != nil {
-		return 0, fmt.Errorf("r860: read reg=%#x: %w", reg, err)
+	if err := t.readRegisters(reg, buf[:]); err != nil {
+		return 0, err
 	}
 
 	return buf[0], nil
+}
+
+// readRegisters fetches len(dst) bytes from the tuner starting at
+// `start`. The chip's I2C engine auto-increments its read pointer,
+// so a single (write-pointer, read-N) transaction covers the
+// whole range.
+//
+// Returned bytes are bit-reversed by the R820T/R860's I2C read
+// engine — every byte's bit order is flipped 0↔7, 1↔6, etc. We
+// undo that here so callers see register values in their natural
+// orientation. librtlsdr's r82xx_read does the same trick.
+func (t *R860) readRegisters(start uint8, dst []byte) error {
+	if int(start)+len(dst) > r860RegCount {
+		return fmt.Errorf("%w: start=%#x len=%d, file size %d",
+			errR860RegRangeOutOfBounds, start, len(dst), r860RegCount)
+	}
+
+	if err := t.i2c.i2cWrite(r860I2CAddr, []byte{start}); err != nil {
+		return fmt.Errorf("r860: write read-pointer reg=%#x: %w", start, err)
+	}
+
+	if err := t.i2c.i2cRead(r860I2CAddr, dst); err != nil {
+		return fmt.Errorf("r860: read regs starting at %#x: %w", start, err)
+	}
+
+	for i := range dst {
+		dst[i] = r860BitRev(dst[i])
+	}
+
+	return nil
+}
+
+// writeRegister programs one register and updates the shadow copy
+// atomically. Use this for full-byte writes; for partial bit
+// updates, use writeRegisterMasked instead.
+func (t *R860) writeRegister(reg, val uint8) error {
+	if err := t.i2c.i2cWrite(r860I2CAddr, []byte{reg, val}); err != nil {
+		return fmt.Errorf("r860: write reg=%#x: %w", reg, err)
+	}
+
+	t.shadow[reg] = val
+
+	return nil
+}
+
+// writeRegisterMasked is the read-modify-write primitive: it
+// computes the new register value by clearing the bits in `mask`
+// from the shadow and OR-ing in the masked bits of `value`, then
+// writes the result. Most R860 registers pack several unrelated
+// fields into eight bits; the chip is silently wrong if any
+// field's bits are clobbered.
+//
+// Always writes (even if the new value matches the shadow). This
+// matches librtlsdr and avoids hidden bugs when the shadow has
+// drifted from real hardware state.
+func (t *R860) writeRegisterMasked(reg, value, mask uint8) error {
+	current := t.shadow[reg]
+	updated := (current &^ mask) | (value & mask)
+
+	return t.writeRegister(reg, updated)
 }
 
 // writeRegisters programs a contiguous range of registers in one
@@ -273,4 +327,24 @@ func (t *R860) writeRegisters(start uint8, values []uint8) error {
 	copy(t.shadow[int(start):int(start)+len(values)], values)
 
 	return nil
+}
+
+// r860BitRevLUT maps a 4-bit nibble to its bit-reversed form. Two
+// LUT lookups (one per nibble) reverse a full byte without a loop.
+// LUT contents follow librtlsdr's r82xx_bitrev_lut.
+//
+//nolint:gochecknoglobals // immutable lookup table.
+var r860BitRevLUT = [16]uint8{
+	0x0, 0x8, 0x4, 0xc, 0x2, 0xa, 0x6, 0xe,
+	0x1, 0x9, 0x5, 0xd, 0x3, 0xb, 0x7, 0xf,
+}
+
+// r860BitRev reverses the bit order of a byte. The R820T/R860's
+// I2C read engine returns bytes in this bit-reversed form;
+// readRegisters applies r860BitRev to undo it before exposing
+// the value to callers.
+func r860BitRev(b uint8) uint8 {
+	const nibbleShift = 4
+
+	return (r860BitRevLUT[b&0x0f] << nibbleShift) | r860BitRevLUT[b>>nibbleShift]
 }

@@ -93,17 +93,25 @@ func (f *fakeI2C) i2cRead(addr uint8, dst []byte) error {
 	return nil
 }
 
-// chipIDOK + initFlush gives detect a passing reading. Since
-// readRegister issues two ops (write pointer, read), the response
-// queue needs one entry to feed the read.
-func chipIDOK() *fakeI2C { return &fakeI2C{readResponses: [][]byte{{r860ChipIDValue}}} }
+// chipIDOK gives detect a passing reading. The R860's I2C engine
+// returns BIT-REVERSED bytes on reads, so the wire byte that the
+// driver bit-reverses back to r860ChipIDValue (0x69) is its
+// reversed form (0x96 = bitrev(0x69)).
+func chipIDOK() *fakeI2C {
+	return &fakeI2C{readResponses: [][]byte{{r860BitRev(r860ChipIDValue)}}}
+}
+
+// r860TestXtalHz is the reference clock used in every R860 test.
+// 28.8 MHz matches the chip-level constant and the dongles
+// targeted by this project.
+const r860TestXtalHz uint32 = 28_800_000
 
 func TestNewR860DetectsAndInits(t *testing.T) {
 	t.Parallel()
 
 	bus := chipIDOK()
 
-	tuner, err := NewR860(bus)
+	tuner, err := NewR860(bus, r860TestXtalHz)
 	if err != nil {
 		t.Fatalf("NewR860: %v", err)
 	}
@@ -145,9 +153,11 @@ func TestNewR860DetectsAndInits(t *testing.T) {
 func TestNewR860RejectsWrongChipID(t *testing.T) {
 	t.Parallel()
 
+	// Wire byte 0xAA bit-reverses to 0x55 — clearly not the Rafael
+	// Micro family marker.
 	bus := &fakeI2C{readResponses: [][]byte{{0xAA}}}
 
-	_, err := NewR860(bus)
+	_, err := NewR860(bus, r860TestXtalHz)
 	if !errors.Is(err, ErrTunerNotPresent) {
 		t.Fatalf("err = %v, want ErrTunerNotPresent", err)
 	}
@@ -169,7 +179,7 @@ func TestNewR860DetectReadFailureSurfaces(t *testing.T) {
 
 	bus := &fakeI2C{readErr: errFakeControlIn}
 
-	if _, err := NewR860(bus); !errors.Is(err, errFakeControlIn) {
+	if _, err := NewR860(bus, r860TestXtalHz); !errors.Is(err, errFakeControlIn) {
 		t.Errorf("err = %v, want wrapping errFakeControlIn", err)
 	}
 }
@@ -179,17 +189,11 @@ func TestNewR860InitWriteFailureSurfaces(t *testing.T) {
 
 	// Detection succeeds (the chip-ID read works); the subsequent
 	// init write fails.
-	bus := chipIDOK()
-	bus.writeErr = errFakeControlOut
-
-	// We didn't fail the detect-time write because the writeErr
-	// applies to ALL writes; rearrange: set writeErr only after
-	// detect would have completed. Simpler: split into two probes.
-	bus = &fakeI2C{
-		readResponses: [][]byte{{r860ChipIDValue}},
+	bus := &fakeI2C{
+		readResponses: [][]byte{{r860BitRev(r860ChipIDValue)}},
 	}
 
-	tuner := &R860{i2c: bus}
+	tuner := &R860{i2c: bus, xtalHz: r860TestXtalHz}
 	if err := tuner.detect(); err != nil {
 		t.Fatalf("detect: %v", err)
 	}
@@ -207,7 +211,7 @@ func TestR860ShadowMatchesInit(t *testing.T) {
 
 	bus := chipIDOK()
 
-	tuner, err := NewR860(bus)
+	tuner, err := NewR860(bus, r860TestXtalHz)
 	if err != nil {
 		t.Fatalf("NewR860: %v", err)
 	}
@@ -232,21 +236,6 @@ func TestR860ShadowMatchesInit(t *testing.T) {
 	}
 }
 
-func TestR860SetFreqStubReturnsSentinel(t *testing.T) {
-	t.Parallel()
-
-	bus := chipIDOK()
-
-	tuner, err := NewR860(bus)
-	if err != nil {
-		t.Fatalf("NewR860: %v", err)
-	}
-
-	if err := tuner.SetFreq(1_090_000_000); !errors.Is(err, errR860SetFreqNotImplemented) {
-		t.Errorf("err = %v, want errR860SetFreqNotImplemented", err)
-	}
-}
-
 func TestR860SatisfiesTunerInterface(t *testing.T) {
 	t.Parallel()
 
@@ -255,7 +244,7 @@ func TestR860SatisfiesTunerInterface(t *testing.T) {
 	// a runtime cast surfaces the failure as a test diagnostic.
 	bus := chipIDOK()
 
-	tuner, err := NewR860(bus)
+	tuner, err := NewR860(bus, r860TestXtalHz)
 	if err != nil {
 		t.Fatalf("NewR860: %v", err)
 	}
@@ -268,7 +257,7 @@ func TestR860WriteRegistersRangeCheck(t *testing.T) {
 
 	bus := chipIDOK()
 
-	tuner, err := NewR860(bus)
+	tuner, err := NewR860(bus, r860TestXtalHz)
 	if err != nil {
 		t.Fatalf("NewR860: %v", err)
 	}
