@@ -20,3 +20,19 @@ type Tuner interface {
 	// tuners cover roughly 24 MHz to 1.766 GHz.
 	SetFreq(hz uint32) error
 }
+
+// i2cTransport is the minimum chip-side surface a Tuner needs. The
+// rtl2832u satisfies it; tuner implementations and their tests are
+// wired against this interface so the tuner side can be tested
+// against a small mock without booting the full chip.
+//
+// enable/disable are split (rather than a single toggle taking
+// bool) so call sites read like prose: enable, batch of ops,
+// disable. Bundling minimises repeater chatter during demod
+// activity.
+type i2cTransport interface {
+	enableI2CRepeater() error
+	disableI2CRepeater() error
+	i2cWrite(addr uint8, data []byte) error
+	i2cRead(addr uint8, dst []byte) error
+}
