@@ -2,20 +2,49 @@ package sdr
 
 import "fmt"
 
-// --- I2C control values ---
+// I2C primer (Inter-Integrated Circuit)
+// =====================================
 //
-// regDemodSoftReset (page 1, addr 0x01) shares duty across three
-// distinct chip operations — soft reset, baseline state, and the
-// I2C repeater bridge. The init flow uses softResetAsserted /
-// softResetReleased; the tuner path uses these two:
+// I2C is a two-wire (clock + data) serial bus that lets one master
+// chip talk to many slave chips over short distances on the same
+// PCB. Each transaction is:
 //
-//	bit 4 = baseline (must stay set)
-//	bit 3 = I2C repeater enable — when set, control transfers
-//	         addressed to chipBlockI2C reach the tuner over the
-//	         chip's I2C bus; when clear, they're ignored.
+//	START | <7-bit address> <R/W bit> | <data bytes...> | STOP
 //
-// Tuner code typically pulses the repeater on, talks, and pulses
-// it off again to keep the bus quiet during demod activity.
+// The master drives the clock; the addressed slave acks each byte
+// or NACKs to refuse. Reads stay at the device's current internal
+// register pointer, so the conventional "read register N" idiom is
+// two transactions: write 1 byte (the pointer N), then read M bytes.
+// That is why i2cReadRegister below issues two control transfers.
+//
+// Addressing gotcha: datasheets often quote the 8-bit form that
+// includes the R/W bit — e.g. R820T's "0x34". Linux usbfs (and the
+// chip's I2C engine) take the 7-bit form, so 0x34 >> 1 = 0x1a is
+// what we put in wValue. Off-by-one-bit gives ENXIO.
+//
+// How demod1090 uses I2C
+// ----------------------
+// The RTL2832U is the I2C master; the tuner (R820T/R860, addressed
+// at 0x1a) is its only slave. The host doesn't drive the bus
+// directly — it asks the chip to relay transactions via USB control
+// transfers addressed to chipBlockI2C. wValue carries the 7-bit
+// slave address; wIndex carries the chip's block-and-direction
+// encoding; the payload is the I2C byte sequence.
+//
+// Repeater bridge
+// ---------------
+// The chip gates this relay through a "repeater" register so I2C
+// traffic doesn't leak onto the tuner bus while the demod is busy
+// streaming samples. The bridge is opened (enableI2CRepeater),
+// kept open for a batch of writes/reads, and closed
+// (disableI2CRepeater) when done. While closed, control transfers
+// to chipBlockI2C are silently dropped — which is the desired
+// safety net during sample streaming.
+//
+// regDemodSoftReset (page 1, addr 0x01) is the same register the
+// init phase pulses for soft reset; bit 3 toggles the repeater,
+// bit 2 the soft reset. The two values below leave bit 4 (the
+// baseline) on so they coexist with the rest of the init state.
 const (
 	i2cRepeaterEnabled  uint8 = 0x18
 	i2cRepeaterDisabled uint8 = 0x10
@@ -50,10 +79,10 @@ func (r *rtl2832u) disableI2CRepeater() error {
 }
 
 // i2cWrite sends data to the I2C device at addr via the chip's
-// repeater. Caller must hold the repeater open (setI2CRepeater(true)
-// before, false after) — i2cWrite does not toggle on its own
-// because most tuner operations bundle multiple writes between a
-// single open/close pair to minimise repeater chatter.
+// repeater. Caller must hold the repeater open (enableI2CRepeater
+// before, disableI2CRepeater after) — i2cWrite does not toggle on
+// its own because most tuner operations bundle multiple writes
+// between a single open/close pair to minimise repeater chatter.
 //
 // On the wire: bmRequestType vendor-OUT, wValue=addr, wIndex=block
 // chipBlockI2C with the WRITE flag, payload=data.
@@ -96,11 +125,9 @@ func (r *rtl2832u) i2cWriteRegister(addr, reg, val uint8) error {
 
 // i2cReadRegister reads a single register on the I2C device: it
 // first writes the register pointer (a one-byte transfer to set
-// the device's read cursor), then reads one byte back.
-//
-// Two transfers are required because I2C bus reads do not carry
-// the register address — the device stays at whichever pointer was
-// last set by a write.
+// the device's read cursor), then reads one byte back. See the
+// "I2C primer" at the top of this file for why this needs two
+// transactions instead of one.
 func (r *rtl2832u) i2cReadRegister(addr, reg uint8) (uint8, error) {
 	if err := r.i2cWrite(addr, []byte{reg}); err != nil {
 		return 0, err
