@@ -2,7 +2,7 @@
 
 Pure Go RTL-SDR + 1090 MHz Mode S / ADS-B demodulator.
 
-`demod1090` owns the radio-to-bits stack: USB → IQ samples → demodulated, CRC-validated Mode S frames. Frame *decoding* (DF parsing, CPR, callsigns, altitude, squawk) is delegated to [`kreklow.us/go/go-adsb`](https://kreklow.us/go/go-adsb).
+`demod1090` owns the radio-to-bits stack: USB → IQ samples → demodulated, CRC-validated Mode S frames. Frame *decoding* (DF parsing, CPR, callsigns, altitude, squawk) is out of scope here; it lives in a separate project paired with this one.
 
 ## Status
 
@@ -34,7 +34,7 @@ Out of scope: other tuners, other SDRs, 978 MHz UAT, Mode S decoding above bit l
 
 ## Hardware target
 
-RTL-SDR dongle (RTL2832U + R860) on a HackerGadgets All-In-One board attached to a uConsole (`aarch64` Linux). Local development host: darwin/arm64 (file-replay only — no USB on darwin).
+RTL-SDR dongle (RTL2832U demodulator + R860 tuner) on a Linux host.
 
 ## Layout
 
