@@ -1,0 +1,160 @@
+//go:build linux
+
+package sdr
+
+import (
+	"errors"
+	"fmt"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+)
+
+// usbdevfsCtrlTransfer mirrors the kernel's struct
+// usbdevfs_ctrltransfer from include/uapi/linux/usbdevice_fs.h:
+//
+//	struct usbdevfs_ctrltransfer {
+//	    __u8  bRequestType;
+//	    __u8  bRequest;
+//	    __u16 wValue;
+//	    __u16 wIndex;
+//	    __u16 wLength;
+//	    __u32 timeout;     /* in milliseconds */
+//	    void __user *data;
+//	};
+//
+// Field order, names, and widths must match exactly: the kernel reads
+// the struct as a flat memory image, so any reordering or padding
+// difference yields silent corruption rather than an obvious error.
+// Go's natural alignment puts the same padding before `data` as the C
+// compiler does on linux/amd64 and linux/arm64 (the only platforms
+// this build target supports), so no explicit padding field is needed.
+type usbdevfsCtrlTransfer struct {
+	bRequestType uint8
+	bRequest     uint8
+	wValue       uint16
+	wIndex       uint16
+	wLength      uint16
+	timeoutMs    uint32
+	data         uintptr
+}
+
+// usbControlTimeoutMs is the per-transfer timeout. librtlsdr uses 300
+// for every RTL2832U register operation: short enough to fail fast
+// when the dongle is unplugged, long enough to not give up on a
+// loaded host. We follow the upstream value rather than tuning down
+// because the chip's response time isn't documented.
+const usbControlTimeoutMs uint32 = 300
+
+// usbControlMaxPayload is the upper bound on data passed to a single
+// USB control transfer. wLength in the kernel struct is a __u16, so
+// the absolute ceiling is 65535; we keep the constant explicit so the
+// bounds check below has a citable value rather than a magic number.
+const usbControlMaxPayload = 1<<16 - 1
+
+// errPayloadTooLarge is the static sentinel for a control transfer
+// whose data would not fit in the wLength field. Static so callers
+// can errors.Is against it.
+var errPayloadTooLarge = errors.New("usb control: payload exceeds wLength")
+
+// USB control transfer bmRequestType for vendor requests addressed to
+// the whole device. RTL2832U register access never strays outside
+// this combination, so we hardcode the values rather than computing
+// them at every call site:
+//
+//	bit 7    : direction (0 = host→device / OUT, 1 = device→host / IN)
+//	bits 6:5 : type      (01 = vendor)
+//	bits 4:0 : recipient (00000 = device)
+const (
+	usbReqTypeVendorIn  uint8 = 0xC0
+	usbReqTypeVendorOut uint8 = 0x40
+)
+
+// _IOC encoding from include/uapi/asm-generic/ioctl.h. The 32-bit
+// ioctl request code packs four fields:
+//
+//	bits 31:30 = direction (0 none, 1 W, 2 R, 3 RW)
+//	bits 29:16 = size of the argument struct in bytes (14 bits)
+//	bits 15:8  = type      (the ioctl "magic", 'U' = 0x55 here)
+//	bits 7:0   = nr        (per-type sequence number, 0 for CONTROL)
+//
+// Computing the request code at run time via unsafe.Sizeof rather
+// than hard-coding 0xc0185500 keeps us correct on any architecture
+// where struct alignment differs (32-bit Linux, hypothetically) — the
+// extra cycles run once, at startup, when the package var initialises.
+const (
+	ioctlDirRW        = 3
+	ioctlSizeBitShift = 16
+	ioctlTypeBitShift = 8
+	ioctlDirBitShift  = 30
+)
+
+func ioctlRequest(dir, typ, nr uint, size uintptr) uint {
+	return dir<<ioctlDirBitShift |
+		uint(size)<<ioctlSizeBitShift |
+		typ<<ioctlTypeBitShift |
+		nr
+}
+
+// usbdevfsControl is the ioctl request code for USBDEVFS_CONTROL,
+// equivalent to the kernel macro:
+//
+//	#define USBDEVFS_CONTROL  _IOWR('U', 0, struct usbdevfs_ctrltransfer)
+//
+//nolint:gochecknoglobals // initialised once from a constant Sizeof; immutable thereafter.
+var usbdevfsControl = ioctlRequest(ioctlDirRW, 'U', 0, unsafe.Sizeof(usbdevfsCtrlTransfer{}))
+
+// controlIn satisfies the controller interface: it issues a vendor IN
+// control transfer and fills data with the chip's response. Returns
+// the number of bytes the kernel reports as transferred.
+func (b *linuxBackend) controlIn(req uint8, value, index uint16, data []byte) (int, error) {
+	return b.doControl(usbReqTypeVendorIn, req, value, index, data)
+}
+
+// controlOut satisfies the controller interface: it issues a vendor
+// OUT control transfer with data as the payload.
+func (b *linuxBackend) controlOut(req uint8, value, index uint16, data []byte) (int, error) {
+	return b.doControl(usbReqTypeVendorOut, req, value, index, data)
+}
+
+// doControl is the shared body for controlIn/controlOut. Splitting
+// it out keeps the public-shaped methods small and the syscall
+// detail in one place, which matters because that detail involves
+// unsafe.Pointer arithmetic that we don't want to multiply.
+func (b *linuxBackend) doControl(reqType, req uint8, value, index uint16, data []byte) (int, error) {
+	if len(data) > usbControlMaxPayload {
+		return 0, fmt.Errorf("%w: %d bytes (max %d)", errPayloadTooLarge, len(data), usbControlMaxPayload)
+	}
+
+	// G103: taking a Go pointer for a syscall argument is the only
+	// way to address a buffer that the kernel will fill or read; the
+	// statement-local lifetime ensures the GC does not move the slice
+	// before unix.Syscall returns. The standard library does this
+	// pattern in syscall/zsyscall_linux_amd64.go and elsewhere.
+	var dataPtr uintptr
+	if len(data) > 0 {
+		dataPtr = uintptr(unsafe.Pointer(&data[0])) //nolint:gosec
+	}
+
+	ctrl := usbdevfsCtrlTransfer{
+		bRequestType: reqType,
+		bRequest:     req,
+		wValue:       value,
+		wIndex:       index,
+		wLength:      uint16(len(data)), //nolint:gosec // bounded by usbControlMaxPayload check above.
+		timeoutMs:    usbControlTimeoutMs,
+		data:         dataPtr,
+	}
+
+	transferred, _, errno := unix.Syscall(
+		unix.SYS_IOCTL,
+		b.dev.Fd(),
+		uintptr(usbdevfsControl),
+		uintptr(unsafe.Pointer(&ctrl)), //nolint:gosec // see G103 comment above; same lifetime invariant.
+	)
+	if errno != 0 {
+		return 0, fmt.Errorf("ioctl USBDEVFS_CONTROL: %w", errno)
+	}
+
+	return int(transferred), nil
+}

@@ -11,6 +11,7 @@ linters:
     - wsl
     - cyclop
     - nolintlint
+    - gomodguard # replaced by gomodguard_v2 in golangci-lint v2.12; default:all already enables the v2 successor.
   settings:
     wsl_v5:
       allow-first-in-block: true
