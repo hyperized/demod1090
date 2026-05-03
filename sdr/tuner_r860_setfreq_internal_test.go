@@ -48,17 +48,34 @@ func TestSetFreq1090MHzWires(t *testing.T) {
 		t.Fatalf("SetFreq: %v", err)
 	}
 
-	// Expected I2C op sequence. Repeater open, the autotune-slow
-	// + vco-current preamble, the 5-byte fineTune probe, the PLL
-	// settings written register-by-register, the autotune-fast
+	// Expected I2C op sequence. Repeater open, then setMux's six
+	// front-end writes (band 588+ for 1090 MHz: open_d=0,
+	// rf_mux_ploy=0x40, tf_c=0, plus xtal/IMR-mem clears), then
+	// the PLL preamble, the 5-byte fineTune probe, the PLL
+	// settings register-by-register, the autotune-fast
 	// finalisation, repeater close.
 	//
 	// Shadow values come from r860InitValues at construction:
-	//   0x10 = 0x6c, 0x12 = 0x80, 0x14 = 0x0f, 0x15 = 0x00,
-	//   0x16 = 0xc0, 0x1a = 0x60. The masked-write helper computes
-	//   the new full byte against those shadows.
+	//   0x08=0xc0, 0x09=0x40, 0x10=0x6c, 0x12=0x80, 0x14=0x0f,
+	//   0x15=0x00, 0x16=0xc0, 0x17=0x30, 0x1a=0x60, 0x1b=0x00.
+	// setMux mutates 0x10 (clear bits 0,1,3) and 0x1a; the PLL
+	// pass then operates on the post-setMux shadow.
 	want := []fakeI2COp{
 		{kind: opEnable},
+		// setMux writes (band 588+):
+		// open_d=0, mask 0x08: shadow=0x30 → 0x30.
+		{kind: opWrite, addr: r860I2CAddr, data: []byte{regR860OpenDrain, 0x30}},
+		// rf_mux_ploy=0x40, mask 0xc3: shadow=0x60 → 0x60 & 0x3c | 0x40 = 0x60.
+		{kind: opWrite, addr: r860I2CAddr, data: []byte{regR860RFMux, 0x60}},
+		// tf_c=0, full byte.
+		{kind: opWrite, addr: r860I2CAddr, data: []byte{regR860TrackingFilt, 0x00}},
+		// xtal cap clear, mask 0x0b: shadow=0x6c → 0x6c & 0xf4 = 0x64.
+		{kind: opWrite, addr: r860I2CAddr, data: []byte{regR860XtalCap, 0x64}},
+		// IMR mem 1 clear, mask 0x3f: shadow=0xc0 → 0xc0.
+		{kind: opWrite, addr: r860I2CAddr, data: []byte{regR860IMRMem1, 0xc0}},
+		// IMR mem 2 clear, mask 0x3f: shadow=0x40 → 0x40.
+		{kind: opWrite, addr: r860I2CAddr, data: []byte{regR860IMRMem2, 0x40}},
+		// PLL preamble:
 		// autotune slow: shadow=0x60, mask=0x0c, value=0 → 0x60.
 		{kind: opWrite, addr: r860I2CAddr, data: []byte{regR860Autotune, 0x60}},
 		// VCO current: shadow=0x80, mask=0xe0, value=0x80 → 0x80.
@@ -69,8 +86,8 @@ func TestSetFreq1090MHzWires(t *testing.T) {
 		// them in place, so opRead sees the wire form (0x04 at
 		// index 4 → bitrevs to 0x20 → vcoFineTune = 2).
 		{kind: opRead, addr: r860I2CAddr, data: []byte{0x00, 0x00, 0x00, 0x00, 0x04}},
-		// divNum=0 << 5: shadow=0x6c, mask=0xe0, value=0 → 0x0c.
-		{kind: opWrite, addr: r860I2CAddr, data: []byte{regR860DivNum, 0x0c}},
+		// divNum=0 << 5: shadow=0x64 (after setMux), mask=0xe0 → 0x04.
+		{kind: opWrite, addr: r860I2CAddr, data: []byte{regR860DivNum, 0x04}},
 		// ni=6, si=0 → full byte 0x06.
 		{kind: opWrite, addr: r860I2CAddr, data: []byte{regR860NiSi, 0x06}},
 		// pwSDM: sdm != 0 so value=0; shadow=0x80, mask=0x08 → 0x80.
@@ -185,7 +202,10 @@ func TestSetFreqShadowReflectsWrites(t *testing.T) {
 		reg  uint8
 		want uint8
 	}{
-		{regR860DivNum, 0x0c},
+		// divNum's shadow is 0x04 after setMux clears 0x10's lower
+		// bits (init 0x6c → 0x64) and the PLL pass leaves divNum=0
+		// in bits [7:5] (0x64 & ~0xe0 = 0x04).
+		{regR860DivNum, 0x04},
 		{regR860NiSi, 0x06},
 		{regR860SDMHigh, 0xD8},
 		{regR860SDMLow, 0xE4},

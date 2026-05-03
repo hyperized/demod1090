@@ -79,11 +79,16 @@ const (
 	sdmLowMask   uint16 = 0xff
 )
 
-// SetFreq implements Tuner. The PLL synthesis path is wrapped in
-// withRepeater so the chip's I2C bridge is open only for the
-// duration of the bus burst.
+// SetFreq implements Tuner. setMux configures the analogue front
+// end for the requested band; the PLL synthesis path then drives
+// the LO. Both stages share one withRepeater bracket so the chip's
+// I2C bridge opens once per call.
 func (t *R860) SetFreq(rfHz uint32) error {
 	return t.withRepeater(func() error {
+		if err := t.setMux(rfHz); err != nil {
+			return err
+		}
+
 		return t.setFreqInner(rfHz)
 	})
 }
