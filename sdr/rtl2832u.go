@@ -70,9 +70,10 @@ const (
 	regUSBEPAFifoCfg uint16 = 0x2160
 )
 
-// SYS block (chipBlockSYS) register addresses are declared in
-// init_linux.go alongside the init sequence that uses them; we hold
-// off introducing them here so unused-symbol lints stay green.
+// SYS block (chipBlockSYS) register addresses live in init_chip.go
+// alongside the phases that use them; declaring registers next to
+// their use site keeps unused-symbol lints quiet and helps readers
+// find the specific phase that touches a given register.
 
 // errShortRead is the static sentinel for "the kernel reported fewer
 // bytes than the operation expected". err113 forbids ad-hoc errors

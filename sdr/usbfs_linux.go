@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"sync"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -93,33 +94,97 @@ func openBackendWithSysfs(cfg config, root string) (backend, error) {
 		// as ErrNoDevice keeps callers' error handling uniform with the
 		// "no dongle plugged in" case.
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf("%w: sysfs %q missing", ErrNoDevice, root)
+			return nil, fmt.Errorf(
+				"%w: sysfs %q missing (mount /sys, or run the container with --privileged)",
+				ErrNoDevice, root)
 		}
 
 		return nil, err
 	}
 
+	if len(devs) == 0 {
+		return nil, fmt.Errorf(
+			"%w: no matching dongles in %s "+
+				"(run `lsusb -d 0bda:` to confirm the dongle is connected; "+
+				"unrecognised clones need an entry added to rtlsdrUSBIDs)",
+			ErrNoDevice, root)
+	}
+
 	if cfg.deviceIndex < 0 || cfg.deviceIndex >= len(devs) {
-		return nil, fmt.Errorf("%w: index=%d, found=%d", ErrNoDevice, cfg.deviceIndex, len(devs))
+		return nil, fmt.Errorf(
+			"%w: index=%d but only %d dongle(s) enumerated; valid range is 0..%d",
+			ErrNoDevice, cfg.deviceIndex, len(devs), len(devs)-1)
 	}
 
 	usb := devs[cfg.deviceIndex]
 
 	device, err := os.OpenFile(usb.devNode, os.O_RDWR, 0)
 	if err != nil {
-		return nil, fmt.Errorf("sdr: open %s: %w", usb.devNode, err)
+		return nil, wrapOpenError(usb.devNode, err)
 	}
 
 	if err := claimInterface(device, 0); err != nil {
 		// Roll back the open: leaving the fd around would leak a kernel
-		// handle if the kernel rejected the claim (e.g. the dvb_usb_rtl28xxu
-		// driver still has the interface, or another userland process owns it).
+		// handle if the kernel rejected the claim (e.g. the
+		// dvb_usb_rtl28xxu driver still has the interface).
 		_ = device.Close()
 
-		return nil, fmt.Errorf("sdr: claim interface 0 on %s: %w", usb.devNode, err)
+		return nil, wrapClaimError(usb, err)
 	}
 
-	return &linuxBackend{dev: device, iface: 0}, nil
+	back := &linuxBackend{dev: device, iface: 0}
+
+	chip := newRTL2832U(back)
+	if err := chip.Init(); err != nil {
+		// The chip rejected baseband init. Most often the dongle is
+		// stuck in DVB-T mode from a prior session; closing the
+		// handle and reopening usually clears it.
+		_ = back.Close()
+
+		return nil, fmt.Errorf("sdr: %w (try unplug+replug, or `usbreset %s`)", err, usb.devNode)
+	}
+
+	return back, nil
+}
+
+// wrapOpenError translates an os.OpenFile failure on /dev/bus/usb/...
+// into a message that names the most likely fix. EACCES is the
+// dominant cause on stock Linux because the device node is root:root
+// 0664 by default.
+func wrapOpenError(devNode string, err error) error {
+	switch {
+	case errors.Is(err, syscall.EACCES):
+		return fmt.Errorf(
+			"sdr: open %s: permission denied "+
+				`(install a udev rule like SUBSYSTEM=="usb", ATTRS{idVendor}=="0bda", `+
+				`MODE="0660", GROUP="plugdev" and add your user to plugdev; `+
+				"or run with sudo for a one-off): %w",
+			devNode, err)
+	case errors.Is(err, syscall.ENOENT):
+		return fmt.Errorf(
+			"sdr: open %s: device node missing "+
+				"(dongle was likely unplugged between enumerate() and OpenFile()): %w",
+			devNode, err)
+	default:
+		return fmt.Errorf("sdr: open %s: %w", devNode, err)
+	}
+}
+
+// wrapClaimError translates a USBDEVFS_CLAIMINTERFACE failure into a
+// message that names the most likely fix. EBUSY is the dominant
+// cause: the kernel's dvb_usb_rtl28xxu driver auto-binds to RTL-SDR
+// dongles and holds the interface.
+func wrapClaimError(usb usbDevice, err error) error {
+	if errors.Is(err, syscall.EBUSY) {
+		return fmt.Errorf(
+			"sdr: claim interface 0 on %s: device busy "+
+				"(unbind the kernel driver: "+
+				"`echo %d-%d | sudo tee /sys/bus/usb/drivers/dvb_usb_rtl28xxu/unbind` "+
+				"or blacklist it via `echo blacklist dvb_usb_rtl28xxu >> /etc/modprobe.d/blacklist-rtl.conf`): %w",
+			usb.devNode, usb.busNum, usb.devNum, err)
+	}
+
+	return fmt.Errorf("sdr: claim interface 0 on %s: %w", usb.devNode, err)
 }
 
 // claimInterface and releaseInterface wrap the USBDEVFS_*INTERFACE ioctls.

@@ -34,12 +34,14 @@ type capturedCall struct {
 }
 
 // mockController fakes the USB control transport. inResponses is
-// consumed FIFO for controlIn calls; an empty queue yields a
-// zero-filled response. Per-direction errors let individual tests
-// exercise the error-wrapping paths in rtl2832u.
+// consumed FIFO for controlIn calls; once it drains, inDefault is
+// used for every subsequent IN — useful for the long demod-flush
+// chains that init phases generate. Per-direction errors let
+// individual tests exercise the error-wrapping paths in rtl2832u.
 type mockController struct {
 	calls       []capturedCall
 	inResponses [][]byte
+	inDefault   []byte
 	inErr       error
 	outErr      error
 }
@@ -50,9 +52,13 @@ func (m *mockController) controlIn(req uint8, value, index uint16, data []byte) 
 	}
 
 	var resp []byte
-	if len(m.inResponses) > 0 {
+
+	switch {
+	case len(m.inResponses) > 0:
 		resp = m.inResponses[0]
 		m.inResponses = m.inResponses[1:]
+	default:
+		resp = m.inDefault
 	}
 
 	count := copy(data, resp)
@@ -132,10 +138,14 @@ func TestRTL2832UWriteByte(t *testing.T) {
 func TestRTL2832UWriteWordBigEndian(t *testing.T) {
 	t.Parallel()
 
+	// Use chipBlockSYS rather than chipBlockUSB so the writeWord
+	// primitive has callers across more than one block (the init
+	// flow uses chipBlockUSB; this test plus the demod tests cover
+	// the others), which keeps the unparam linter satisfied.
 	mock := &mockController{}
 	chip := newRTL2832U(mock)
 
-	if err := chip.writeWord(chipBlockUSB, regUSBEPACtl, 0x1002); err != nil {
+	if err := chip.writeWord(chipBlockSYS, 0x3010, 0x1002); err != nil {
 		t.Fatalf("writeWord: %v", err)
 	}
 
