@@ -5,15 +5,53 @@ import (
 	"fmt"
 )
 
+// R820T / R860 primer
+// ===================
+//
+// The R820T (and its rebranded successor the R820T2 / R860) is a
+// silicon-tuned superheterodyne receiver chip from Rafael Micro.
+// It is the front-end RF stage in most modern RTL-SDR dongles:
+// roughly 28 MHz to 1.766 GHz, with on-chip LNA, mixer, IF filter,
+// and PLL-driven local oscillator.
+//
+// The chip lives on the RTL2832U's I2C bus at 7-bit address 0x1a.
+// It is not addressable from the host directly — every write or
+// read passes through the demodulator's I2C repeater (see i2c.go).
+//
+// Why it's complicated
+// --------------------
+//   - No public datasheet. All knowledge of the register map comes
+//     from osmocom's reverse-engineered driver. Bit semantics that
+//     look arbitrary often are: we transcribe them and trust.
+//   - Most registers are write-only. The chip exposes only its
+//     ID and a few status bits via reads. Anything else needs a
+//     shadow register array on the host to do read-modify-write
+//     without losing state.
+//   - Tuning is non-trivial. SetFreq is not a single register
+//     write — it picks a VCO band, computes integer-N and a 16-bit
+//     sigma-delta fractional, then writes ~7 PLL-related
+//     registers in the right order. The PLL math lives separately
+//     in tuner_r860_pll.go.
+//
+// What this driver does
+// ---------------------
+//   - Detects the chip by reading register 0x00, expecting 0x69
+//     (the Rafael Micro family marker — same on R820T, R820T2,
+//     R860, R828D).
+//   - Initialises the chip with a 27-byte seed register table
+//     (registers 0x05..0x1f) — the values Realtek's Windows DAB/FM
+//     driver uses as a sane baseline.
+//   - Tunes via SetFreq (PLL synthesis) and, when the band tables
+//     land, configures the right RF/IF/LNA paths via setMux.
+//
+// Source for register map and init values: osmocom rtl-sdr's
+// tuner_r82xx.c (BSD-2). Refresh by re-reading the upstream file:
+// https://github.com/osmocom/rtl-sdr/blob/master/src/tuner_r82xx.c
+
 // --- R860 / R820T silicon constants ---
 //
-// The R860 is Rafael Micro's rebranded successor to the R820T2; the
-// register map is interchangeable. We use one driver for both and
-// just label it R860 because that is what current dongles ship.
-//
-// Source: osmocom rtl-sdr's tuner_r82xx.c (BSD-2). Refresh by
-// re-reading the upstream file:
-// https://github.com/osmocom/rtl-sdr/blob/master/src/tuner_r82xx.c
+// Pulled from osmocom librtlsdr's tuner_r82xx.c plus its header.
+// Refresh via the URL above whenever the upstream driver changes.
 const (
 	// r860I2CAddr is the tuner's 7-bit I2C address. librtlsdr lists
 	// it as 0x34 in 8-bit form (with the R/W bit); the chip's I2C

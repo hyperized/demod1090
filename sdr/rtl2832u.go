@@ -6,6 +6,52 @@ import (
 	"fmt"
 )
 
+// RTL2832U primer
+// ===============
+//
+// The RTL2832U is a Realtek COFDM demodulator chip originally
+// designed for European DVB-T digital television. The reason it
+// matters for SDR is that an undocumented hidden mode lets the
+// chip stream its 8-bit ADC samples (interleaved I and Q) over
+// USB instead of decoding them into a transport stream — turning
+// every cheap DVB-T USB stick into a 24 MHz to 1.7 GHz
+// software-defined receiver. Antti Palosaari first published the
+// trick in 2012; osmocom librtlsdr made it portable.
+//
+// The chip is not a tuner. It only handles baseband: it expects a
+// front-end (the R820T/R860 in our hardware) to mix the requested
+// RF down before the chip's ADC samples it. The chip drives the
+// tuner over its built-in I2C bus — see i2c.go for that primer.
+//
+// Register layout
+// ---------------
+// Configuration is split across seven register groups, each
+// addressed via the upper byte of the USB control transfer's
+// wIndex field (chipBlock below):
+//
+//	0  Demod        — demodulator core (paged; see demod registers)
+//	1  USB          — USB endpoint controller, FIFO config
+//	2  SYS          — system control, GPIO, demod power rails
+//	3  Tuner        — tuner I2C bus (we use chipBlockI2C in practice)
+//	4  ROM          — boot ROM (untouched in SDR mode)
+//	5  IR           — IR receiver (unused)
+//	6  I2C          — generic I2C; how we reach the tuner
+//
+// The lower byte of wIndex carries a direction flag (0x10 = WRITE,
+// 0x00 = READ). The chip enforces this at the silicon level — a
+// USB control transfer with the wrong direction flag is silently
+// discarded.
+//
+// Demod registers use a separate addressing scheme: the address
+// goes in wValue's high byte with a 0x20 suffix (see encodeDemodAddr)
+// and the page number lives in wIndex's low byte. The chip's demod
+// register file is buffered, so every demod write must be followed
+// by a flush read on any demod page — we do this automatically
+// (see demodFlush below).
+//
+// We talk to all of this via USB control transfers (USBDEVFS_CONTROL
+// ioctl on Linux, see control_linux.go).
+
 // controller is the USB control-transfer abstraction used by the
 // RTL2832U chip driver and (later) the tuner drivers. The Linux
 // backend in control_linux.go implements it via the USBDEVFS_CONTROL
