@@ -1,0 +1,14 @@
+/demod1090
+/demod1090-*
+*.test
+*.out
+coverage.*
+*.iq
+.env
+.env.*
+!.env.example
+.DS_Store
+.idea/
+.vscode/
+.claude/
+/Plan.MD
