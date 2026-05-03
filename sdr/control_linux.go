@@ -5,6 +5,7 @@ package sdr
 import (
 	"errors"
 	"fmt"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -53,9 +54,13 @@ const usbControlTimeoutMs uint32 = 300
 const usbControlMaxPayload = 1<<16 - 1
 
 // errPayloadTooLarge is the static sentinel for a control transfer
-// whose data would not fit in the wLength field. Static so callers
-// can errors.Is against it.
-var errPayloadTooLarge = errors.New("usb control: payload exceeds wLength")
+// whose data would not fit in the wLength field. Reaching this is a
+// programming error inside demod1090 (RTL2832U registers are 1, 2, or
+// 4 bytes — never anywhere near 64 KiB), so the message says so.
+var errPayloadTooLarge = errors.New(
+	"usb control: payload exceeds wLength; this is a programming error " +
+		"in demod1090 — please file an issue with the failing call site",
+)
 
 // USB control transfer bmRequestType for vendor requests addressed to
 // the whole device. RTL2832U register access never strays outside
@@ -153,8 +158,37 @@ func (b *linuxBackend) doControl(reqType, req uint8, value, index uint16, data [
 		uintptr(unsafe.Pointer(&ctrl)), //nolint:gosec // see G103 comment above; same lifetime invariant.
 	)
 	if errno != 0 {
-		return 0, fmt.Errorf("ioctl USBDEVFS_CONTROL: %w", errno)
+		return 0, wrapControlErrno(errno)
 	}
 
 	return int(transferred), nil
+}
+
+// wrapControlErrno turns the bare errno returned by USBDEVFS_CONTROL
+// into a message that names the most likely cause for the failure
+// modes we actually see in practice. Everything else falls through
+// to the bare ioctl wrap, so unfamiliar errnos stay visible rather
+// than getting buried by a generic message.
+func wrapControlErrno(errno syscall.Errno) error {
+	switch {
+	case errors.Is(errno, syscall.EPIPE):
+		return fmt.Errorf(
+			"ioctl USBDEVFS_CONTROL: stalled endpoint (the chip rejected "+
+				"the request — usually means init was incomplete or the "+
+				"register/page is wrong; reopening the device clears the stall): %w",
+			errno)
+	case errors.Is(errno, syscall.ETIMEDOUT):
+		return fmt.Errorf(
+			"ioctl USBDEVFS_CONTROL: timed out after %d ms (host is heavily "+
+				"loaded, USB cable/hub flaky, or chip is wedged — try a different "+
+				"USB port and check `dmesg` for hub errors): %w",
+			usbControlTimeoutMs, errno)
+	case errors.Is(errno, syscall.ENODEV):
+		return fmt.Errorf(
+			"ioctl USBDEVFS_CONTROL: no such device (the dongle was "+
+				"disconnected mid-operation; reopen with sdr.Open after re-plug): %w",
+			errno)
+	default:
+		return fmt.Errorf("ioctl USBDEVFS_CONTROL: %w", errno)
+	}
 }

@@ -11,7 +11,11 @@ import (
 // other operating systems are buildable for editing/CI but cannot open a
 // dongle. We return a typed sentinel rather than a string so callers can
 // branch on it with errors.Is in cross-platform integration code.
-var ErrUnsupportedPlatform = errors.New("demod1090/sdr: USB backend is not implemented on this platform")
+var ErrUnsupportedPlatform = errors.New(
+	"demod1090/sdr: USB backend is not implemented on this platform " +
+		"(Linux is the only deploy target; on darwin use file replay or " +
+		"run demod1090 inside a Linux container with /dev/bus/usb mounted)",
+)
 
 // ErrNoDevice reports that no RTL-SDR dongle was found at the requested
 // device index. The Linux backend matches dongles by USB VID:PID against

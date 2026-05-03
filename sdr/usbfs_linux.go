@@ -60,10 +60,14 @@ const (
 	usbdevfsReleaseInterface uint = 0x80045510
 )
 
-// errReadNotImplemented is the placeholder returned by Read until M5
-// wires the bulk-URB ring. Internal because callers should treat it as a
+// errReadNotImplemented is the placeholder returned by Read until the
+// bulk-URB ring lands. Internal because callers should treat it as a
 // transient stub, not part of the long-term API surface.
-var errReadNotImplemented = errors.New("sdr: bulk read not yet implemented (planned for M5)")
+var errReadNotImplemented = errors.New(
+	"sdr: bulk read is not yet implemented; this build of demod1090 " +
+		"can open and initialise an RTL-SDR but cannot stream samples. " +
+		"Track milestone progress in the README's status table or via `git log --grep=^M5`",
+)
 
 // linuxBackend owns a usbfs file descriptor with one claimed interface.
 // It does not yet drive bulk transfers — that is M5's responsibility.
