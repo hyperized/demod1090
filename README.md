@@ -10,8 +10,8 @@ Early scaffolding. See `Plan.MD` for the full design and milestone roadmap.
 
 | Milestone | Status |
 |---|---|
-| M1 — Project scaffolding | in progress |
-| M2 — `sdr.Receiver` + linux/usbfs backend | pending |
+| M1 — Project scaffolding | complete |
+| M2 — `sdr.Receiver` + linux/usbfs backend | complete |
 | M3 — RTL2832U init | pending |
 | M4 — R860 tuner driver | pending |
 | M5 — Bulk read loop | pending |
