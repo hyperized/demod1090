@@ -66,13 +66,14 @@ const (
 var errReadNotImplemented = errors.New(
 	"sdr: bulk read is not yet implemented; this build of demod1090 " +
 		"can open and initialise an RTL-SDR but cannot stream samples. " +
-		"Track milestone progress in the README's status table or via `git log --grep=^M5`",
+		"See the README status table for current capability",
 )
 
 // linuxBackend owns a usbfs file descriptor with one claimed interface.
-// It does not yet drive bulk transfers — that is M5's responsibility.
-// The mu/closed pair makes Close idempotent and safe under concurrent
-// callers (e.g. a Read goroutine plus a context-cancellation watchdog).
+// It does not yet drive bulk transfers — that path is reserved for the
+// URB-ring implementation. The mu/closed pair makes Close idempotent
+// and safe under concurrent callers (e.g. a Read goroutine plus a
+// context-cancellation watchdog).
 type linuxBackend struct {
 	dev    *os.File
 	iface  uint32
@@ -148,6 +149,12 @@ func openBackendWithSysfs(cfg config, root string) (backend, error) {
 		return nil, fmt.Errorf("sdr: %w (try unplug+replug, or `usbreset %s`)", err, usb.devNode)
 	}
 
+	if _, err := chip.SetSampleRate(cfg.sampleRateHz); err != nil {
+		_ = back.Close()
+
+		return nil, fmt.Errorf("sdr: configure sample rate: %w", err)
+	}
+
 	return back, nil
 }
 
@@ -210,9 +217,9 @@ func releaseInterface(dev *os.File, iface uint32) error {
 	return nil
 }
 
-// Read is a placeholder until M5. Honouring ctx.Err() lets the caller
-// bail out of any wait loops they wrap around Read once the real bulk
-// path is in place.
+// Read is a placeholder until bulk transfers land. Honouring
+// ctx.Err() lets the caller bail out of any wait loops they wrap
+// around Read once the real bulk path is in place.
 func (*linuxBackend) Read(ctx context.Context, _ []byte) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, fmt.Errorf("sdr: read cancelled: %w", err)

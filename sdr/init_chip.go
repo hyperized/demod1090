@@ -33,8 +33,8 @@ const (
 // --- SYS-block register addresses (chipBlockSYS) ---
 //
 // Names match `enum sys_reg` in osmocom librtlsdr's include/rtl-sdr.h.
-// Only the registers Init() touches are listed; later milestones can
-// extend this set.
+// Only the registers Init() touches are listed; the set can grow as
+// later phases need new addresses.
 const (
 	regSYSDemodCtl  uint16 = 0x3000
 	regSYSDemodCtl1 uint16 = 0x300b

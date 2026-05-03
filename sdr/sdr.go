@@ -93,9 +93,10 @@ type backend interface {
 }
 
 // Open enumerates RTL-SDR devices and opens the one at the configured
-// index. The returned Receiver has a claimed USB interface but is not
-// yet programmed: RTL2832U init lands in M3, the R860 tuner in M4, and
-// the bulk-read URB ring in M5. Always Close the Receiver when done.
+// index. The returned Receiver has a claimed USB interface and a
+// chip-initialised demodulator. Tuning to a centre frequency requires
+// a Tuner; bulk reads land once the URB ring is in place. Always
+// Close the Receiver when done.
 func Open(opts ...Option) (*Receiver, error) {
 	cfg := defaultConfig()
 	for _, opt := range opts {
