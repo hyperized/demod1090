@@ -61,6 +61,7 @@ type config struct {
 	ifBWFine   int
 	ifHPF      int
 	filterExt  int
+	biasTee    int
 }
 
 // ifFilterUnset is the sentinel for IF-filter CLI flags meaning
@@ -112,6 +113,10 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 			"(corner, attenuation) tuple per code.")
 	flagSet.IntVar(&cfg.filterExt, "filter-ext", ifFilterUnset,
 		"R860 FILTER_EXT bit (R30[6]): 0=disable, 1=enable; -1=leave at default. Empirical.")
+	flagSet.IntVar(&cfg.biasTee, "bias-tee", ifFilterUnset,
+		"power the dongle's bias-tee output on GPIO0: 0=off, 1=on; -1=leave the chip at its boot default. "+
+			"Most V3-class RTL-SDR dongles wire bias-tee to GPIO0; "+
+			"clones with non-standard wiring need a custom build.")
 	flagSet.BoolVar(&cfg.beastOutput, "beast", false, "emit Mode-S Beast format on stdout (default: hex)")
 	flagSet.BoolVar(&cfg.autoGain, "auto-gain", false,
 		"run the auto-tune algorithm at Open: pin Mixer/VGA at max, walk LNA "+
@@ -181,7 +186,7 @@ func gainOptions(cfg config) []sdr.Option {
 // sdr.Options. Unset flags (sentinel ifFilterUnset = -1) skip the
 // option entirely so the chip stays at its init-seed value.
 func filterOptions(cfg config) []sdr.Option {
-	const maxFilterOpts = 3 // bw, hpf, ext
+	const maxFilterOpts = 4 // bw, hpf, ext, biasTee
 
 	opts := make([]sdr.Option, 0, maxFilterOpts)
 
@@ -207,6 +212,10 @@ func filterOptions(cfg config) []sdr.Option {
 
 	if cfg.filterExt != ifFilterUnset {
 		opts = append(opts, sdr.WithFilterExt(cfg.filterExt != 0))
+	}
+
+	if cfg.biasTee != ifFilterUnset {
+		opts = append(opts, sdr.WithBiasTee(cfg.biasTee != 0))
 	}
 
 	return opts

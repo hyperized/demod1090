@@ -58,6 +58,21 @@ type config struct {
 	ifBandwidth ifBandwidthSetting
 	ifHighPass  ifHighPassSetting
 	filterExt   filterExtSetting
+
+	// Bias-tee. The zero value is "do not touch the chip's
+	// bias-tee state"; WithBiasTee flips applied=true.
+	biasTee biasTeeSetting
+}
+
+// biasTeeSetting holds an optional bias-tee override. The chip's
+// bias-tee defaults to off at boot on every dongle we've seen,
+// but we still distinguish "user did not pass WithBiasTee" from
+// "user passed WithBiasTee(false)" so an explicit `--bias-tee=false`
+// is a deterministic disable rather than a no-op.
+type biasTeeSetting struct {
+	gpio    uint8
+	enable  bool
+	applied bool
 }
 
 // ifBandwidthSetting holds an optional override for FILT_BW
@@ -177,6 +192,34 @@ func WithIFBandwidth(coarse, fine uint8) Option {
 func WithIFHighPass(code uint8) Option {
 	return func(c *config) {
 		c.ifHighPass = ifHighPassSetting{code: code, applied: true}
+	}
+}
+
+// WithBiasTee toggles the dongle's bias-tee output on its
+// conventional GPIO0 pin. Powers an external active LNA / filter
+// from the antenna coax on V3-class dongles. No-op on dongles
+// without a bias-tee circuit (the GPIO drives a high-impedance
+// pin) — but harmless either way.
+func WithBiasTee(enable bool) Option {
+	return func(c *config) {
+		c.biasTee = biasTeeSetting{
+			gpio:    defaultBiasTeeGPIO,
+			enable:  enable,
+			applied: true,
+		}
+	}
+}
+
+// WithBiasTeeGPIO is the escape hatch for clones that wire the
+// bias-tee to a non-default GPIO. Pass the GPIO index (0..7) plus
+// the desired enable state.
+func WithBiasTeeGPIO(gpio uint8, enable bool) Option {
+	return func(c *config) {
+		c.biasTee = biasTeeSetting{
+			gpio:    gpio,
+			enable:  enable,
+			applied: true,
+		}
 	}
 }
 

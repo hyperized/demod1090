@@ -178,3 +178,51 @@ func TestSetFilterExtWrapsBusErr(t *testing.T) {
 		t.Errorf("err = %v, want wrapping errFakeControlOut", err)
 	}
 }
+
+// Public-method tests cover the withRepeater wrappers on R860,
+// which the apply* internal-method tests above don't.
+
+func TestPublicSetIFBandwidthOpensRepeater(t *testing.T) {
+	t.Parallel()
+
+	tuner, bus := gainTunerOnFakeBus(t)
+
+	if err := tuner.SetIFBandwidth(0, 1); err != nil {
+		t.Fatalf("SetIFBandwidth: %v", err)
+	}
+
+	if first, last := bus.ops[0].kind, bus.ops[len(bus.ops)-1].kind; first != opEnable || last != opDisable {
+		t.Errorf("repeater bracket = %q ... %q, want %q ... %q",
+			first, last, opEnable, opDisable)
+	}
+}
+
+func TestPublicSetIFHighPassOpensRepeater(t *testing.T) {
+	t.Parallel()
+
+	tuner, bus := gainTunerOnFakeBus(t)
+
+	if err := tuner.SetIFHighPass(R860HPF1MHz); err != nil {
+		t.Fatalf("SetIFHighPass: %v", err)
+	}
+
+	if first, last := bus.ops[0].kind, bus.ops[len(bus.ops)-1].kind; first != opEnable || last != opDisable {
+		t.Errorf("repeater bracket = %q ... %q, want %q ... %q",
+			first, last, opEnable, opDisable)
+	}
+}
+
+func TestPublicSetFilterExtOpensRepeater(t *testing.T) {
+	t.Parallel()
+
+	tuner, bus := gainTunerOnFakeBus(t)
+
+	if err := tuner.SetFilterExt(true); err != nil {
+		t.Fatalf("SetFilterExt: %v", err)
+	}
+
+	if first, last := bus.ops[0].kind, bus.ops[len(bus.ops)-1].kind; first != opEnable || last != opDisable {
+		t.Errorf("repeater bracket = %q ... %q, want %q ... %q",
+			first, last, opEnable, opDisable)
+	}
+}

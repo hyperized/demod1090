@@ -112,6 +112,44 @@ func TestWithGainResolvesTableEntry(t *testing.T) {
 	}
 }
 
+func TestFilterAndBiasTeeOptions(t *testing.T) {
+	t.Parallel()
+
+	cfg := defaultConfig()
+
+	WithIFBandwidth(2, 11)(&cfg)
+	WithIFHighPass(R860HPF1MHz)(&cfg)
+	WithFilterExt(true)(&cfg)
+	WithBiasTee(true)(&cfg)
+
+	if !cfg.ifBandwidth.applied || cfg.ifBandwidth.coarse != 2 || cfg.ifBandwidth.fine != 11 {
+		t.Errorf("ifBandwidth = %+v, want {2, 11, true}", cfg.ifBandwidth)
+	}
+
+	if !cfg.ifHighPass.applied || cfg.ifHighPass.code != R860HPF1MHz {
+		t.Errorf("ifHighPass = %+v, want {R860HPF1MHz, true}", cfg.ifHighPass)
+	}
+
+	if !cfg.filterExt.applied || !cfg.filterExt.enable {
+		t.Errorf("filterExt = %+v, want {true, true}", cfg.filterExt)
+	}
+
+	if !cfg.biasTee.applied || cfg.biasTee.gpio != defaultBiasTeeGPIO || !cfg.biasTee.enable {
+		t.Errorf("biasTee = %+v, want {0, true, true}", cfg.biasTee)
+	}
+}
+
+func TestWithBiasTeeGPIOOverridesPin(t *testing.T) {
+	t.Parallel()
+
+	cfg := defaultConfig()
+	WithBiasTeeGPIO(5, true)(&cfg)
+
+	if !cfg.biasTee.applied || cfg.biasTee.gpio != 5 || !cfg.biasTee.enable {
+		t.Errorf("biasTee = %+v, want {5, true, true}", cfg.biasTee)
+	}
+}
+
 func TestWithAutoGainEnablesFlag(t *testing.T) {
 	t.Parallel()
 

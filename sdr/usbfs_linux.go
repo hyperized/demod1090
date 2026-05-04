@@ -253,6 +253,12 @@ func configureChipAndTuner(cfg config, usb usbDevice, back *linuxBackend) error 
 		return fmt.Errorf("sdr: configure tuner filter: %w", err)
 	}
 
+	if cfg.biasTee.applied {
+		if err := chip.setBiasTee(cfg.biasTee.gpio, cfg.biasTee.enable); err != nil {
+			return fmt.Errorf("sdr: configure bias-tee: %w", err)
+		}
+	}
+
 	// initUSB left EPA_CTL in the halt state; flip it to run before
 	// the first bulk read so the kernel doesn't get EPIPE.
 	if err := chip.ResetSampleBuffer(); err != nil {
