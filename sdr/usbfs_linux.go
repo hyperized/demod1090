@@ -249,6 +249,10 @@ func configureChipAndTuner(cfg config, usb usbDevice, back *linuxBackend) error 
 		return fmt.Errorf("sdr: configure tuner gain: %w", err)
 	}
 
+	if err := applyTunerFilter(tuner, cfg); err != nil {
+		return fmt.Errorf("sdr: configure tuner filter: %w", err)
+	}
+
 	// initUSB left EPA_CTL in the halt state; flip it to run before
 	// the first bulk read so the kernel doesn't get EPIPE.
 	if err := chip.ResetSampleBuffer(); err != nil {
@@ -299,6 +303,31 @@ func applyTunerGain(tuner Tuner, cfg config) error {
 
 	if err := tuner.SetVGAGain(cfg.vgaGain); err != nil {
 		return fmt.Errorf("VGA: %w", err)
+	}
+
+	return nil
+}
+
+// applyTunerFilter pushes IF-filter overrides down to the Tuner.
+// Each setting checks its applied flag so the chip stays at its
+// init-seed value when the user hasn't asked for an override.
+func applyTunerFilter(tuner Tuner, cfg config) error {
+	if cfg.ifBandwidth.applied {
+		if err := tuner.SetIFBandwidth(cfg.ifBandwidth.coarse, cfg.ifBandwidth.fine); err != nil {
+			return fmt.Errorf("IF bandwidth: %w", err)
+		}
+	}
+
+	if cfg.ifHighPass.applied {
+		if err := tuner.SetIFHighPass(cfg.ifHighPass.code); err != nil {
+			return fmt.Errorf("IF highpass: %w", err)
+		}
+	}
+
+	if cfg.filterExt.applied {
+		if err := tuner.SetFilterExt(cfg.filterExt.enable); err != nil {
+			return fmt.Errorf("filter ext: %w", err)
+		}
 	}
 
 	return nil

@@ -51,6 +51,34 @@ type config struct {
 	vgaGain   GainStage
 
 	autoGain bool
+
+	// IF filter overrides. The zero value of `*FilterSet` is "leave
+	// the chip at its init-seed value"; only the explicit Options
+	// flip the field to applied=true.
+	ifBandwidth ifBandwidthSetting
+	ifHighPass  ifHighPassSetting
+	filterExt   filterExtSetting
+}
+
+// ifBandwidthSetting holds an optional override for FILT_BW
+// (coarse) and FILT_CODE (fine). The applied flag distinguishes
+// "user did not pass WithIFBandwidth" from "user passed
+// WithIFBandwidth(0, 0)" so the open path can leave the chip at
+// its seed values when the user hasn't asked for an override.
+type ifBandwidthSetting struct {
+	coarse  uint8
+	fine    uint8
+	applied bool
+}
+
+type ifHighPassSetting struct {
+	code    uint8
+	applied bool
+}
+
+type filterExtSetting struct {
+	enable  bool
+	applied bool
 }
 
 func defaultConfig() config {
@@ -127,6 +155,38 @@ func WithMixerGain(stage GainStage) Option {
 // increments per R860 datasheet table 6-3.
 func WithVGAGain(stage GainStage) Option {
 	return func(c *config) { c.vgaGain = stage }
+}
+
+// WithIFBandwidth overrides the R860's channel-filter
+// bandwidth. coarse selects FILT_BW (0-3, 0=widest, 3=narrowest);
+// fine selects FILT_CODE (0-15, 0=widest, 15=narrowest). The
+// public datasheet does not document absolute Hz for these; the
+// chip ships init-seed values that match librtlsdr's default
+// (FILT_BW=3 narrow, FILT_CODE=6 mid). Override only after
+// measuring frame yield against the seed values.
+func WithIFBandwidth(coarse, fine uint8) Option {
+	return func(c *config) {
+		c.ifBandwidth = ifBandwidthSetting{coarse: coarse, fine: fine, applied: true}
+	}
+}
+
+// WithIFHighPass overrides the R860's channel-filter high-pass
+// corner. Use the R860HPF* constants from tuner_r860_filter.go
+// (R860HPF5MHz down to R860HPF500kHz, plus the per-attenuation
+// variants the datasheet table 6-3 documents).
+func WithIFHighPass(code uint8) Option {
+	return func(c *config) {
+		c.ifHighPass = ifHighPassSetting{code: code, applied: true}
+	}
+}
+
+// WithFilterExt enables or disables the R860's "filter extension
+// for weak signal conditions" (datasheet R30 bit [6]). The
+// internal mechanism is undocumented; toggle it empirically.
+func WithFilterExt(enable bool) Option {
+	return func(c *config) {
+		c.filterExt = filterExtSetting{enable: enable, applied: true}
+	}
 }
 
 // WithAutoGain runs the auto-tune algorithm at Open time. The

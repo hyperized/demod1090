@@ -29,6 +29,26 @@ type Tuner interface {
 	SetLNAGain(stage GainStage) error
 	SetMixerGain(stage GainStage) error
 	SetVGAGain(stage GainStage) error
+
+	// SetIFBandwidth programs the tuner's channel-filter bandwidth.
+	// coarse and fine are raw register step indices (0-3 and 0-15
+	// on R820T-family silicon, mapping to relative widths the
+	// public datasheet does not document in absolute Hz). Tuners
+	// without a programmable channel filter may return ErrUnsupported.
+	SetIFBandwidth(coarse, fine uint8) error
+
+	// SetIFHighPass programs the channel filter's high-pass
+	// corner. code is a 4-bit field whose values map to documented
+	// (corner, attenuation) tuples on R820T-family silicon —
+	// callers should use the R860HPF* constants rather than raw
+	// numbers.
+	SetIFHighPass(code uint8) error
+
+	// SetFilterExt enables or disables the chip's "filter extension"
+	// for weak-signal conditions. The exact mechanism is not
+	// documented in the public datasheet; empirically toggling this
+	// on a marginal chain may help.
+	SetFilterExt(enable bool) error
 }
 
 // GainStage describes how one tuner gain stage operates.

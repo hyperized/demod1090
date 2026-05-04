@@ -56,7 +56,17 @@ type config struct {
 	beastOutput    bool
 	probeStats     bool
 	autoGain       bool
+
+	ifBWCoarse int
+	ifBWFine   int
+	ifHPF      int
+	filterExt  int
 }
+
+// ifFilterUnset is the sentinel for IF-filter CLI flags meaning
+// "leave the chip at its init-seed value". A negative number is
+// safe because the underlying register fields are 4-bit unsigned.
+const ifFilterUnset = -1
 
 // vgaGainCentiDBUnset is the sentinel that distinguishes "user did
 // not pass --vga-gain-db" from "user passed 0". We can't use a
@@ -92,6 +102,16 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 		"VGA gain step 0..15 (overrides --gain and --vga-gain-db); -1 = AGC")
 	flagSet.IntVar(&cfg.vgaGainCentiDB, "vga-gain-db", vgaGainCentiDBUnset,
 		"VGA gain target in centi-dB (e.g. 200 for +2.00 dB); range -1200..+4050")
+	flagSet.IntVar(&cfg.ifBWCoarse, "if-bw-coarse", ifFilterUnset,
+		"R860 IF channel-filter coarse bandwidth (FILT_BW): 0=widest, 3=narrowest. "+
+			"Leave unset to keep the chip's init-seed value.")
+	flagSet.IntVar(&cfg.ifBWFine, "if-bw-fine", ifFilterUnset,
+		"R860 IF channel-filter fine bandwidth (FILT_CODE): 0..15, 0=widest, 15=narrowest.")
+	flagSet.IntVar(&cfg.ifHPF, "if-hpf", ifFilterUnset,
+		"R860 IF high-pass corner code 0..15; see datasheet R11 HPF[3:0] for the "+
+			"(corner, attenuation) tuple per code.")
+	flagSet.IntVar(&cfg.filterExt, "filter-ext", ifFilterUnset,
+		"R860 FILTER_EXT bit (R30[6]): 0=disable, 1=enable; -1=leave at default. Empirical.")
 	flagSet.BoolVar(&cfg.beastOutput, "beast", false, "emit Mode-S Beast format on stdout (default: hex)")
 	flagSet.BoolVar(&cfg.autoGain, "auto-gain", false,
 		"run the auto-tune algorithm at Open: pin Mixer/VGA at max, walk LNA "+
@@ -157,6 +177,41 @@ func gainOptions(cfg config) []sdr.Option {
 	return opts
 }
 
+// filterOptions converts the IF-filter CLI flags to the matching
+// sdr.Options. Unset flags (sentinel ifFilterUnset = -1) skip the
+// option entirely so the chip stays at its init-seed value.
+func filterOptions(cfg config) []sdr.Option {
+	const maxFilterOpts = 3 // bw, hpf, ext
+
+	opts := make([]sdr.Option, 0, maxFilterOpts)
+
+	if cfg.ifBWCoarse != ifFilterUnset || cfg.ifBWFine != ifFilterUnset {
+		coarse := cfg.ifBWCoarse
+		fine := cfg.ifBWFine
+
+		if coarse == ifFilterUnset {
+			coarse = 0
+		}
+
+		if fine == ifFilterUnset {
+			fine = 0
+		}
+
+		//nolint:gosec // bounded above by ManualGainStep-style range checks in the sdr package.
+		opts = append(opts, sdr.WithIFBandwidth(uint8(coarse), uint8(fine)))
+	}
+
+	if cfg.ifHPF != ifFilterUnset {
+		opts = append(opts, sdr.WithIFHighPass(uint8(cfg.ifHPF))) //nolint:gosec // 0..15 by user contract.
+	}
+
+	if cfg.filterExt != ifFilterUnset {
+		opts = append(opts, sdr.WithFilterExt(cfg.filterExt != 0))
+	}
+
+	return opts
+}
+
 // run is the real entry point — main() just calls os.Exit(run(...))
 // so tests can drive it with their own argv and capture stdout/
 // stderr without forking a subprocess.
@@ -203,13 +258,15 @@ func probeSignalStats(ctx context.Context, cfg config, stderr io.Writer) int {
 	)
 
 	gain := gainOptions(cfg)
-	opts := make([]sdr.Option, 0, 3+len(gain))
+	filt := filterOptions(cfg)
+	opts := make([]sdr.Option, 0, 3+len(gain)+len(filt))
 	opts = append(opts,
 		sdr.WithCenterFreq(cfg.centerFreqHz),
 		sdr.WithSampleRate(cfg.sampleRateHz),
 		sdr.WithDevice(cfg.deviceIndex),
 	)
 	opts = append(opts, gain...)
+	opts = append(opts, filt...)
 
 	//nolint:contextcheck // sdr.Open does not take a ctx; the auto-tune path self-bounds.
 	rcv, err := sdr.Open(opts...)
@@ -301,13 +358,15 @@ type processFunc func(iq []byte) []demod.Frame
 // ErrUnsupportedPlatform / ErrNoDevice on stderr.
 func runStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int {
 	gain := gainOptions(cfg)
-	opts := make([]sdr.Option, 0, 3+len(gain))
+	filt := filterOptions(cfg)
+	opts := make([]sdr.Option, 0, 3+len(gain)+len(filt))
 	opts = append(opts,
 		sdr.WithCenterFreq(cfg.centerFreqHz),
 		sdr.WithSampleRate(cfg.sampleRateHz),
 		sdr.WithDevice(cfg.deviceIndex),
 	)
 	opts = append(opts, gain...)
+	opts = append(opts, filt...)
 
 	//nolint:contextcheck // sdr.Open does not take a ctx; the auto-tune path self-bounds.
 	rcv, err := sdr.Open(opts...)
