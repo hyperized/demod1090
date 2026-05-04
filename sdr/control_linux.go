@@ -87,17 +87,36 @@ const (
 // than hard-coding 0xc0185500 keeps us correct on any architecture
 // where struct alignment differs (32-bit Linux, hypothetically) — the
 // extra cycles run once, at startup, when the package var initialises.
+// ioctl direction codes per the _IOC family. The names follow the
+// kernel macros' convention: "read" / "write" describe the transfer
+// from the caller's perspective:
+//
+//	_IO   — no data argument
+//	_IOR  — kernel writes into the caller's buffer (caller reads)
+//	_IOW  — caller writes into the kernel's buffer (caller writes)
+//	_IOWR — both directions, used when a single struct carries
+//	         both inputs and outputs (e.g. USBDEVFS_CONTROL).
 const (
-	ioctlDirRW        = 3
+	ioctlDirNone  = 0
+	ioctlDirWrite = 1
+	ioctlDirRead  = 2
+	ioctlDirRW    = ioctlDirWrite | ioctlDirRead
+
 	ioctlSizeBitShift = 16
 	ioctlTypeBitShift = 8
 	ioctlDirBitShift  = 30
+
+	// ioctlTypeUSBDevFS is the kernel's "magic" letter for the
+	// usbfs ioctl family ('U' = 0x55). Every ioctl this driver
+	// issues uses it, so we hardcode the value inside ioctlRequest
+	// rather than thread it through every call site.
+	ioctlTypeUSBDevFS = 'U'
 )
 
-func ioctlRequest(dir, typ, nr uint, size uintptr) uint {
+func ioctlRequest(dir, nr uint, size uintptr) uint {
 	return dir<<ioctlDirBitShift |
 		uint(size)<<ioctlSizeBitShift |
-		typ<<ioctlTypeBitShift |
+		ioctlTypeUSBDevFS<<ioctlTypeBitShift |
 		nr
 }
 
@@ -107,7 +126,13 @@ func ioctlRequest(dir, typ, nr uint, size uintptr) uint {
 //	#define USBDEVFS_CONTROL  _IOWR('U', 0, struct usbdevfs_ctrltransfer)
 //
 //nolint:gochecknoglobals // initialised once from a constant Sizeof; immutable thereafter.
-var usbdevfsControl = ioctlRequest(ioctlDirRW, 'U', 0, unsafe.Sizeof(usbdevfsCtrlTransfer{}))
+var usbdevfsControl = ioctlRequest(ioctlDirRW, usbdevfsNRControl, unsafe.Sizeof(usbdevfsCtrlTransfer{}))
+
+// usbdevfsNRControl is the per-type sequence number for
+// USBDEVFS_CONTROL. Names of the form usbdevfsNR* live next to
+// their ioctl request codes; bulk_linux.go declares the bulk-side
+// NRs in the same style.
+const usbdevfsNRControl = 0
 
 // controlIn satisfies the controller interface: it issues a vendor IN
 // control transfer and fills data with the chip's response. Returns
