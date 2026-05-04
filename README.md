@@ -15,9 +15,10 @@ Early. The radio side is taking shape; the DSP side is stubbed.
   - RTL2832U register read/write primitives over `USBDEVFS_CONTROL`.
   - RTL2832U baseband init sequence (FIR, AGC, Zero-IF, etc.).
   - `SetSampleRate` with valid-range and gap validation.
-  - `Tuner` interface + `SetCenterFreq` delegation (interface only — no implementations yet).
+  - `Tuner` interface + `SetCenterFreq` delegation.
+  - R820T / R860 tuner driver: detect, init register table, PLL synthesis (band selection + integer-N + 16-bit sigma-delta fractional), per-band setMux front-end configuration.
+  - End-to-end `Open` flow: enumerate → claim → chip init → sample rate → tuner detect+init → centre-frequency lock.
 - **Pending**
-  - R820T / R860 tuner driver.
   - Bulk-read URB ring (the actual sample stream).
   - Magnitude LUT + 1090 MHz preamble detector.
   - PPM bit demodulation + CRC-24 frame validation.

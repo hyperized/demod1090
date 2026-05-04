@@ -154,6 +154,23 @@ func openBackendWithSysfs(cfg config, root string) (backend, error) {
 		return nil, fmt.Errorf("sdr: configure sample rate: %w", err)
 	}
 
+	tuner, err := NewR860(chip, referenceClockHz)
+	if err != nil {
+		_ = back.Close()
+
+		return nil, fmt.Errorf("sdr: attach tuner: %w", err)
+	}
+
+	if err := chip.SetCenterFreq(cfg.centerFreqHz, tuner); err != nil {
+		_ = back.Close()
+
+		return nil, fmt.Errorf(
+			"sdr: configure centre frequency to %d Hz: %w "+
+				"(check the requested RF is within the tuner's 28 MHz..1.766 GHz range, "+
+				"and that antenna/cable losses leave enough signal for PLL lock)",
+			cfg.centerFreqHz, err)
+	}
+
 	return back, nil
 }
 
