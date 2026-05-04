@@ -89,7 +89,7 @@ func (c *captureReader) Read(ctx context.Context, dst []byte) (int, error) {
 		return count, nil
 	}
 
-	// The upstream sampleReader is the *sdr.Receiver wrapper
+	// The upstream sampleReader is the *rtl2832u.Receiver wrapper
 	// used by runStream, which already wraps its own errors;
 	// preserving its error chain (via fmt.Errorf wrap) keeps
 	// errors.Is checks working through this layer.

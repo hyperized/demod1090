@@ -24,7 +24,7 @@ import (
 
 	"github.com/hyperized/demod1090/beast"
 	"github.com/hyperized/demod1090/demod"
-	"github.com/hyperized/demod1090/sdr"
+	"github.com/hyperized/rtl2832u"
 )
 
 // readChunkSize is the IQ read chunk: 32 KiB matches one URB-ring
@@ -37,7 +37,7 @@ var version = "0.0.0-dev"
 
 // gainStageFlag is the magic value that means "leave this stage on
 // AGC". Negative numbers are rejected by R860 step validation, so
-// reusing -1 (which is also sdr.GainAGC) is unambiguous.
+// reusing -1 (which is also rtl2832u.GainAGC) is unambiguous.
 const gainStageFlagAGC = -1
 
 // config holds the parsed CLI flags. Pulling them into a struct
@@ -97,10 +97,10 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 	)
 
 	flagSet.BoolVar(&cfg.showVersion, "version", false, "print version and exit")
-	flagSet.Uint64Var(&center, "center-freq", uint64(sdr.DefaultCenterFreqHz), "centre frequency in Hz")
-	flagSet.Uint64Var(&rate, "sample-rate", uint64(sdr.DefaultSampleRateHz), "sample rate in Hz")
+	flagSet.Uint64Var(&center, "center-freq", uint64(rtl2832u.DefaultCenterFreqHz), "centre frequency in Hz")
+	flagSet.Uint64Var(&rate, "sample-rate", uint64(rtl2832u.DefaultSampleRateHz), "sample rate in Hz")
 	flagSet.IntVar(&cfg.deviceIndex, "device", 0, "device index (0 = first dongle)")
-	flagSet.IntVar(&cfg.gainTenthsDB, "gain", sdr.GainAGC,
+	flagSet.IntVar(&cfg.gainTenthsDB, "gain", rtl2832u.GainAGC,
 		"librtlsdr-style tuner gain in tenths of dB (e.g. 496 for 49.6 dB); -1 = AGC")
 	flagSet.IntVar(&cfg.lnaGainStep, "lna-gain", gainStageFlagAGC,
 		"LNA gain step 0..15 (overrides --gain); -1 = AGC")
@@ -163,7 +163,7 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 }
 
 // gainOptions converts the parsed CLI flags to the ordered slice
-// of sdr.Options that produces the requested gain configuration.
+// of rtl2832u.Options that produces the requested gain configuration.
 // Resolution order matches functional-options last-wins semantics:
 //
 //  1. WithGain (librtlsdr-style ladder; AGC if cfg.gainTenthsDB == GainAGC).
@@ -172,36 +172,36 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 //
 // --vga-gain wins over --vga-gain-db when both are set so the more
 // precise option wins. Unset stage flags inherit from step 1.
-func gainOptions(cfg config) []sdr.Option {
+func gainOptions(cfg config) []rtl2832u.Option {
 	// --auto-gain takes precedence over every other gain flag:
 	// the search produces its own per-stage configuration, so
 	// layering --gain or --lna-gain on top would be undefined.
 	if cfg.autoGain {
-		return []sdr.Option{sdr.WithAutoGain()}
+		return []rtl2832u.Option{rtl2832u.WithAutoGain()}
 	}
 
 	// At most: 1 base WithGain + 3 per-stage overrides.
 	const maxGainOpts = 4
 
-	opts := make([]sdr.Option, 0, maxGainOpts)
-	opts = append(opts, sdr.WithGain(cfg.gainTenthsDB))
+	opts := make([]rtl2832u.Option, 0, maxGainOpts)
+	opts = append(opts, rtl2832u.WithGain(cfg.gainTenthsDB))
 
 	if cfg.lnaGainStep != gainStageFlagAGC {
-		stage := sdr.ManualGainStep(uint8(cfg.lnaGainStep)) //nolint:gosec // bounded by ManualGainStep clamp.
-		opts = append(opts, sdr.WithLNAGain(stage))
+		stage := rtl2832u.ManualGainStep(uint8(cfg.lnaGainStep)) //nolint:gosec // bounded by ManualGainStep clamp.
+		opts = append(opts, rtl2832u.WithLNAGain(stage))
 	}
 
 	if cfg.mixerGainStep != gainStageFlagAGC {
-		stage := sdr.ManualGainStep(uint8(cfg.mixerGainStep)) //nolint:gosec // bounded by ManualGainStep clamp.
-		opts = append(opts, sdr.WithMixerGain(stage))
+		stage := rtl2832u.ManualGainStep(uint8(cfg.mixerGainStep)) //nolint:gosec // bounded by ManualGainStep clamp.
+		opts = append(opts, rtl2832u.WithMixerGain(stage))
 	}
 
 	switch {
 	case cfg.vgaGainStep != gainStageFlagAGC:
-		stage := sdr.ManualGainStep(uint8(cfg.vgaGainStep)) //nolint:gosec // bounded by ManualGainStep clamp.
-		opts = append(opts, sdr.WithVGAGain(stage))
+		stage := rtl2832u.ManualGainStep(uint8(cfg.vgaGainStep)) //nolint:gosec // bounded by ManualGainStep clamp.
+		opts = append(opts, rtl2832u.WithVGAGain(stage))
 	case cfg.vgaGainCentiDB != vgaGainCentiDBUnset:
-		opts = append(opts, sdr.WithVGAGain(sdr.VGAStepForCentiDB(cfg.vgaGainCentiDB)))
+		opts = append(opts, rtl2832u.WithVGAGain(rtl2832u.VGAStepForCentiDB(cfg.vgaGainCentiDB)))
 	default:
 		// No VGA-specific override; the WithGain step (or AGC default) covers it.
 	}
@@ -209,27 +209,27 @@ func gainOptions(cfg config) []sdr.Option {
 	return opts
 }
 
-// baseOptions assembles the always-present sdr.Options every code
+// baseOptions assembles the always-present rtl2832u.Options every code
 // path needs (centre frequency, sample rate, device index, and
 // frequency correction). Pulled out so probeSignalStats and
 // runStream stay in sync without copy-paste drift when a new
 // always-on knob lands.
-func baseOptions(cfg config) []sdr.Option {
-	return []sdr.Option{
-		sdr.WithCenterFreq(cfg.centerFreqHz),
-		sdr.WithSampleRate(cfg.sampleRateHz),
-		sdr.WithDevice(cfg.deviceIndex),
-		sdr.WithFrequencyCorrection(cfg.freqCorrectionPPM),
+func baseOptions(cfg config) []rtl2832u.Option {
+	return []rtl2832u.Option{
+		rtl2832u.WithCenterFreq(cfg.centerFreqHz),
+		rtl2832u.WithSampleRate(cfg.sampleRateHz),
+		rtl2832u.WithDevice(cfg.deviceIndex),
+		rtl2832u.WithFrequencyCorrection(cfg.freqCorrectionPPM),
 	}
 }
 
 // filterOptions converts the IF-filter CLI flags to the matching
-// sdr.Options. Unset flags (sentinel ifFilterUnset = -1) skip the
+// rtl2832u.Options. Unset flags (sentinel ifFilterUnset = -1) skip the
 // option entirely so the chip stays at its init-seed value.
-func filterOptions(cfg config) []sdr.Option {
+func filterOptions(cfg config) []rtl2832u.Option {
 	const maxFilterOpts = 4 // bw, hpf, ext, biasTee
 
-	opts := make([]sdr.Option, 0, maxFilterOpts)
+	opts := make([]rtl2832u.Option, 0, maxFilterOpts)
 
 	if cfg.ifBWCoarse != ifFilterUnset || cfg.ifBWFine != ifFilterUnset {
 		coarse := cfg.ifBWCoarse
@@ -244,19 +244,19 @@ func filterOptions(cfg config) []sdr.Option {
 		}
 
 		//nolint:gosec // bounded above by ManualGainStep-style range checks in the sdr package.
-		opts = append(opts, sdr.WithIFBandwidth(uint8(coarse), uint8(fine)))
+		opts = append(opts, rtl2832u.WithIFBandwidth(uint8(coarse), uint8(fine)))
 	}
 
 	if cfg.ifHPF != ifFilterUnset {
-		opts = append(opts, sdr.WithIFHighPass(uint8(cfg.ifHPF))) //nolint:gosec // 0..15 by user contract.
+		opts = append(opts, rtl2832u.WithIFHighPass(uint8(cfg.ifHPF))) //nolint:gosec // 0..15 by user contract.
 	}
 
 	if cfg.filterExt != ifFilterUnset {
-		opts = append(opts, sdr.WithFilterExt(cfg.filterExt != 0))
+		opts = append(opts, rtl2832u.WithFilterExt(cfg.filterExt != 0))
 	}
 
 	if cfg.biasTee != ifFilterUnset {
-		opts = append(opts, sdr.WithBiasTee(cfg.biasTee != 0))
+		opts = append(opts, rtl2832u.WithBiasTee(cfg.biasTee != 0))
 	}
 
 	return opts
@@ -298,7 +298,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 // replayStream runs the demod loop against a captured IQ file
-// instead of an open USB device. Skips sdr.Open entirely so the
+// instead of an open USB device. Skips rtl2832u.Open entirely so the
 // path is repeatable across runs and works on hosts without an
 // SDR backend.
 func replayStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int {
@@ -364,13 +364,13 @@ func probeSignalStats(ctx context.Context, cfg config, stderr io.Writer) int {
 	base := baseOptions(cfg)
 	gain := gainOptions(cfg)
 	filt := filterOptions(cfg)
-	opts := make([]sdr.Option, 0, len(base)+len(gain)+len(filt))
+	opts := make([]rtl2832u.Option, 0, len(base)+len(gain)+len(filt))
 	opts = append(opts, base...)
 	opts = append(opts, gain...)
 	opts = append(opts, filt...)
 
-	//nolint:contextcheck // sdr.Open does not take a ctx; the auto-tune path self-bounds.
-	rcv, err := sdr.Open(opts...)
+	//nolint:contextcheck // rtl2832u.Open does not take a ctx; the auto-tune path self-bounds.
+	rcv, err := rtl2832u.Open(opts...)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "demod1090: open: %v\n", err)
 
@@ -439,7 +439,7 @@ const (
 	maxInt16 = 1<<15 - 1
 )
 
-// sampleReader is the subset of *sdr.Receiver runStream consumes
+// sampleReader is the subset of *rtl2832u.Receiver runStream consumes
 // once the device is open. Defining it here lets streamFrames take
 // a mock so the demod/output loop can be tested without real
 // silicon — the only hardware-required code stays inside runStream
@@ -455,19 +455,19 @@ type sampleReader interface {
 type processFunc func(iq []byte) []demod.Frame
 
 // runStream is the hardware-touching path. On hosts without an SDR
-// backend it returns 1 after sdr.Open's helpful-error wrap surfaces
+// backend it returns 1 after rtl2832u.Open's helpful-error wrap surfaces
 // ErrUnsupportedPlatform / ErrNoDevice on stderr.
 func runStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int {
 	base := baseOptions(cfg)
 	gain := gainOptions(cfg)
 	filt := filterOptions(cfg)
-	opts := make([]sdr.Option, 0, len(base)+len(gain)+len(filt))
+	opts := make([]rtl2832u.Option, 0, len(base)+len(gain)+len(filt))
 	opts = append(opts, base...)
 	opts = append(opts, gain...)
 	opts = append(opts, filt...)
 
-	//nolint:contextcheck // sdr.Open does not take a ctx; the auto-tune path self-bounds.
-	rcv, err := sdr.Open(opts...)
+	//nolint:contextcheck // rtl2832u.Open does not take a ctx; the auto-tune path self-bounds.
+	rcv, err := rtl2832u.Open(opts...)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "demod1090: open: %v\n", err)
 

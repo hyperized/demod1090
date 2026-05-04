@@ -39,7 +39,7 @@ func TestRunNoHardwareExitsOne(t *testing.T) {
 	t.Parallel()
 
 	// On platforms without an SDR backend (darwin always; linux
-	// without a dongle) sdr.Open returns ErrUnsupportedPlatform
+	// without a dongle) rtl2832u.Open returns ErrUnsupportedPlatform
 	// or ErrNoDevice, both of which the CLI surfaces as exit 1
 	// with a "demod1090: open:" line on stderr.
 	var stdout, stderr bytes.Buffer
