@@ -99,7 +99,7 @@ func TestReapURBSurfacesIoctlError(t *testing.T) {
 	}
 }
 
-func TestReapURBNoBlockSurfacesIoctlError(t *testing.T) {
+func TestDrainNextURBSurfacesIoctlError(t *testing.T) {
 	t.Parallel()
 
 	back := linuxBackendOnPipe(t)
@@ -107,7 +107,7 @@ func TestReapURBNoBlockSurfacesIoctlError(t *testing.T) {
 	// REAPURBNDELAY on a pipe yields ENOTTY (not EAGAIN), so the
 	// caller sees a wrapped error rather than the empty "no URB
 	// completed yet" return.
-	if _, _, err := back.reapURBNoBlock(); err == nil {
+	if _, err := back.drainNextURB(); err == nil {
 		t.Error("expected REAPURBNDELAY on a pipe to surface an error")
 	}
 }

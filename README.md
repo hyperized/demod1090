@@ -18,8 +18,9 @@ Early. The radio side is taking shape; the DSP side is stubbed.
   - `Tuner` interface + `SetCenterFreq` delegation.
   - R820T / R860 tuner driver: detect, init register table, PLL synthesis (band selection + integer-N + 16-bit sigma-delta fractional), per-band setMux front-end configuration.
   - End-to-end `Open` flow: enumerate → claim → chip init → sample rate → tuner detect+init → centre-frequency lock.
+  - Bulk-read URB ring: lazy-start on first `Read`, ring of 32 × 16 KiB URBs, drop-oldest backpressure with a dropped-chunk counter.
 - **Pending**
-  - Bulk-read URB ring (the actual sample stream).
+  - Magnitude LUT + 1090 MHz preamble detector.
   - Magnitude LUT + 1090 MHz preamble detector.
   - PPM bit demodulation + CRC-24 frame validation.
   - Beast / hex frame emission CLI.

@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -60,24 +61,45 @@ const (
 	usbdevfsReleaseInterface uint = 0x80045510
 )
 
-// errReadNotImplemented is the placeholder returned by Read until the
-// bulk-URB ring lands. Internal because callers should treat it as a
-// transient stub, not part of the long-term API surface.
-var errReadNotImplemented = errors.New(
-	"sdr: bulk read is not yet implemented; this build of demod1090 " +
-		"can open and initialise an RTL-SDR but cannot stream samples",
-)
-
-// linuxBackend owns a usbfs file descriptor with one claimed interface.
-// It does not yet drive bulk transfers — that path is reserved for the
-// URB-ring implementation. The mu/closed pair makes Close idempotent
-// and safe under concurrent callers (e.g. a Read goroutine plus a
-// context-cancellation watchdog).
+// linuxBackend owns a usbfs file descriptor with one claimed
+// interface and (lazily, on first Read) a goroutine that streams
+// IQ samples from the chip's bulk IN endpoint via a ring of
+// USBDEVFS URBs.
+//
+// Concurrency
+// -----------
+//   - mu / closed guard the lifecycle bits the public API touches
+//     (Close idempotency, ensuring the stream is started exactly
+//     once).
+//   - The stream goroutine is the single producer for streamCh;
+//     Receiver.Read is the single consumer. The channel itself
+//     handles synchronisation.
+//   - droppedURBs is bumped from the producer when the channel is
+//     full and the oldest chunk is overwritten — atomic so external
+//     diagnostics readers can sample it without a lock.
+//   - urbs/urbBufs are owned by the stream goroutine after
+//     startStream returns. The kernel writes into urbBufs while
+//     URBs are in flight, so they must outlive every URB submitted
+//     against them; we reuse the same backing slices for the
+//     stream's lifetime.
 type linuxBackend struct {
-	dev    *os.File
-	iface  uint32
+	dev   *os.File
+	iface uint32
+
 	mu     sync.Mutex
 	closed bool
+
+	streamOnce sync.Once
+	streamErr  error
+	streamCh   chan []byte
+	streamDone chan struct{}
+
+	urbs    []usbdevfsURB
+	urbBufs [][]byte
+
+	readTail []byte
+
+	droppedURBs atomic.Uint64
 }
 
 //nolint:ireturn // backend is the polymorphic seam between platform builds.
@@ -233,30 +255,80 @@ func releaseInterface(dev *os.File, iface uint32) error {
 	return nil
 }
 
-// Read is a placeholder until bulk transfers land. Honouring
-// ctx.Err() lets the caller bail out of any wait loops they wrap
-// around Read once the real bulk path is in place.
-func (*linuxBackend) Read(ctx context.Context, _ []byte) (int, error) {
+// Read fills dst with interleaved unsigned 8-bit IQ samples and
+// returns the number of bytes written. The first call lazily
+// starts the stream goroutine; subsequent calls drain the same
+// channel. Honours ctx.Err() so callers can interrupt long Reads.
+func (b *linuxBackend) Read(ctx context.Context, dst []byte) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, fmt.Errorf("sdr: read cancelled: %w", err)
 	}
 
-	return 0, errReadNotImplemented
+	if err := b.ensureStream(); err != nil {
+		return 0, err
+	}
+
+	count := 0
+
+	// Drain the leftover from a previous Read first; we only put
+	// bytes here when a chunk was larger than the caller's buffer.
+	if len(b.readTail) > 0 {
+		copied := copy(dst, b.readTail)
+		b.readTail = b.readTail[copied:]
+		count += copied
+	}
+
+	for count < len(dst) {
+		select {
+		case chunk, ok := <-b.streamCh:
+			if !ok {
+				return count, b.streamErr
+			}
+
+			copied := copy(dst[count:], chunk)
+			count += copied
+
+			if copied < len(chunk) {
+				b.readTail = chunk[copied:]
+			}
+		case <-ctx.Done():
+			return count, fmt.Errorf("sdr: read cancelled: %w", ctx.Err())
+		case <-b.streamDone:
+			return count, b.streamErr
+		}
+	}
+
+	return count, nil
 }
 
 // Close releases the USB interface and closes the file descriptor.
-// Releasing must precede the close: closing the fd alone leaves the
-// kernel's claim record pinned until the device is physically unplugged,
-// which would block subsequent demod1090 invocations.
+// If the stream goroutine is running, Close discards every URB it
+// holds and waits for the goroutine to drain before tearing the
+// device down — the kernel needs every URB accounted for or it
+// keeps the descriptor pinned.
+//
+// Releasing the interface must precede closing the fd: closing
+// the fd alone leaves the kernel's claim record pinned until the
+// device is physically unplugged, which would block subsequent
+// demod1090 invocations.
 func (b *linuxBackend) Close() error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-
 	if b.closed {
+		b.mu.Unlock()
+
 		return nil
 	}
 
 	b.closed = true
+	b.mu.Unlock()
+
+	if b.streamDone != nil {
+		for i := range b.urbs {
+			_ = b.discardURB(&b.urbs[i])
+		}
+
+		<-b.streamDone
+	}
 
 	var firstErr error
 	if err := releaseInterface(b.dev, b.iface); err != nil {
@@ -268,4 +340,11 @@ func (b *linuxBackend) Close() error {
 	}
 
 	return firstErr
+}
+
+// DroppedURBs returns the cumulative count of sample chunks the
+// stream had to drop because the consumer fell behind. Useful for
+// production diagnostics; safe to call from any goroutine.
+func (b *linuxBackend) DroppedURBs() uint64 {
+	return b.droppedURBs.Load()
 }

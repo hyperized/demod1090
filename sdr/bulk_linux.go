@@ -162,15 +162,13 @@ func (b *linuxBackend) reapURB() (*usbdevfsURB, error) {
 	return completed, nil
 }
 
-// reapURBNoBlock attempts to reap a completed URB without blocking.
+// drainNextURB attempts to reap a completed URB without blocking.
 // The bool is false (with err == nil) when no URB has completed
 // yet (kernel reports EAGAIN); used by the stream shutdown path
 // to drain any URBs the kernel still holds without hanging on a
-// stall.
-//
-// The three-return signature avoids nilnil: callers check err
-// first, then the hasURB bool, then dereference urb.
-func (b *linuxBackend) reapURBNoBlock() (*usbdevfsURB, bool, error) {
+// stall. Callers don't need the URB pointer — the kernel has
+// already written status into our backing slice.
+func (b *linuxBackend) drainNextURB() (bool, error) {
 	var completed *usbdevfsURB
 
 	_, _, errno := unix.Syscall(
@@ -181,13 +179,13 @@ func (b *linuxBackend) reapURBNoBlock() (*usbdevfsURB, bool, error) {
 	)
 	if errno != 0 {
 		if errors.Is(errno, syscall.EAGAIN) {
-			return nil, false, nil
+			return false, nil
 		}
 
-		return nil, false, fmt.Errorf("ioctl USBDEVFS_REAPURBNDELAY: %w", errno)
+		return false, fmt.Errorf("ioctl USBDEVFS_REAPURBNDELAY: %w", errno)
 	}
 
-	return completed, true, nil
+	return completed != nil, nil
 }
 
 // discardURB cancels an in-flight URB. The kernel will eventually
@@ -218,3 +216,181 @@ func (b *linuxBackend) discardURB(urb *usbdevfsURB) error {
 // expression underflows uintptr and the build fails — louder than
 // a runtime mis-decode.
 const _ uintptr = 56 - unsafe.Sizeof(usbdevfsURB{})
+
+// --- Bulk stream parameters ---
+//
+// streamRingURBs and streamURBLen size the URB ring. 32 × 16 KiB =
+// 512 KiB total, which is what librtlsdr defaults to and what real
+// dongles tolerate well: enough to absorb scheduler jitter on a
+// busy host, small enough that the buffers fit comfortably in
+// data cache.
+const (
+	streamRingURBs = 32
+	streamURBLen   = 16 * 1024
+	streamChanCap  = streamRingURBs
+)
+
+// errStreamShortReap is the static sentinel for a reapURB call
+// that returned no URB at all. The kernel should always hand back
+// a pointer when the syscall succeeds; a nil return is a sign of
+// driver corruption rather than expected behaviour.
+var errStreamShortReap = errors.New("sdr: bulk reap returned no URB despite success")
+
+// errStreamURBStatus wraps the kernel's reported errno on a
+// completed URB. Errno values are platform-defined small integers
+// (e.g. -EOVERFLOW, -EPROTO); the wrap surfaces the raw number so
+// users can grep kernel logs without a translation table.
+var errStreamURBStatus = errors.New("sdr: bulk URB completed with non-zero status")
+
+// ensureStream lazily starts the streaming goroutine on the first
+// Read call. sync.Once guarantees the URB ring is allocated and
+// submitted exactly once even under concurrent Reads; subsequent
+// calls see streamErr (which may be nil for success) without
+// re-running the body.
+func (b *linuxBackend) ensureStream() error {
+	b.streamOnce.Do(func() {
+		b.streamErr = b.startStream()
+	})
+
+	return b.streamErr
+}
+
+// startStream allocates the URB ring, submits every URB, and
+// launches the reaper goroutine. On any submit failure it discards
+// the URBs already submitted and drains via reapURBNoBlock so the
+// kernel doesn't keep a dangling reference.
+func (b *linuxBackend) startStream() error {
+	b.urbBufs = make([][]byte, streamRingURBs)
+	b.urbs = make([]usbdevfsURB, streamRingURBs)
+
+	for idx := range b.urbs {
+		b.urbBufs[idx] = make([]byte, streamURBLen)
+		b.urbs[idx] = usbdevfsURB{
+			urbType:  usbdevfsURBTypeBulk,
+			endpoint: usbBulkInEndpoint,
+			//nolint:gosec // urb buffer pinned for stream lifetime in b.urbBufs.
+			buffer: uintptr(unsafe.Pointer(&b.urbBufs[idx][0])),
+			//nolint:gosec // streamURBLen is a small constant fitting in int32.
+			bufferLength: int32(streamURBLen),
+			//nolint:gosec // ring index, bounded by streamRingURBs.
+			userContext: uintptr(idx),
+		}
+
+		if err := b.submitURB(&b.urbs[idx]); err != nil {
+			b.unwindSubmittedURBs(idx)
+
+			return fmt.Errorf("sdr: stream submit URB %d/%d: %w", idx, streamRingURBs, err)
+		}
+	}
+
+	b.streamCh = make(chan []byte, streamChanCap)
+	b.streamDone = make(chan struct{})
+
+	go b.runStreamReaper()
+
+	return nil
+}
+
+// unwindSubmittedURBs cancels the URBs we managed to submit before
+// hitting an error during startup, then drains the kernel's queue
+// via the non-blocking reap so the device file descriptor is in a
+// clean state for Close.
+func (b *linuxBackend) unwindSubmittedURBs(submitted int) {
+	for idx := range submitted {
+		_ = b.discardURB(&b.urbs[idx])
+	}
+
+	for {
+		hasURB, err := b.drainNextURB()
+		if err != nil || !hasURB {
+			return
+		}
+	}
+}
+
+// runStreamReaper is the body of the streaming goroutine. It reaps
+// URBs as they complete, copies the data into a fresh slice (so
+// the URB buffer can be reused immediately), pushes to streamCh
+// with drop-oldest backpressure, and resubmits the URB.
+//
+// On shutdown (b.closed flips true after Close discards every URB)
+// the reaper stops resubmitting and counts the cancelled URBs back
+// from the kernel; once every URB is accounted for it closes
+// streamDone and exits.
+func (b *linuxBackend) runStreamReaper() {
+	defer close(b.streamDone)
+
+	pending := uint32(streamRingURBs)
+
+	for pending > 0 {
+		urb, err := b.reapURB()
+		if err != nil {
+			b.streamErr = err
+
+			return
+		}
+
+		if urb == nil {
+			b.streamErr = errStreamShortReap
+
+			return
+		}
+
+		b.mu.Lock()
+		shutdown := b.closed
+		b.mu.Unlock()
+
+		if shutdown {
+			pending--
+
+			continue
+		}
+
+		if urb.status != 0 {
+			b.streamErr = fmt.Errorf("%w: status=%d ep=%#x", errStreamURBStatus, urb.status, urb.endpoint)
+
+			return
+		}
+
+		b.dispatchChunk(urb)
+
+		if err := b.submitURB(urb); err != nil {
+			b.streamErr = err
+
+			return
+		}
+	}
+}
+
+// dispatchChunk copies the just-reaped bytes into a fresh slice
+// (the URB buffer is reused immediately on resubmit) and hands the
+// chunk to the consumer channel. Drop-oldest backpressure: if the
+// channel is full we evict the head and bump droppedURBs so a
+// stalled consumer cannot stall the chip.
+func (b *linuxBackend) dispatchChunk(urb *usbdevfsURB) {
+	idx := int(urb.userContext)
+	actual := int(urb.actualLength)
+
+	chunk := make([]byte, actual)
+	copy(chunk, b.urbBufs[idx][:actual])
+
+	select {
+	case b.streamCh <- chunk:
+		return
+	default:
+	}
+
+	// Channel full — drain the oldest chunk to make room.
+	select {
+	case <-b.streamCh:
+		b.droppedURBs.Add(1)
+	default:
+	}
+
+	select {
+	case b.streamCh <- chunk:
+	default:
+		// Still full (consumer racing the producer); drop the new chunk.
+		b.droppedURBs.Add(1)
+	}
+}

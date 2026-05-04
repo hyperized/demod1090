@@ -111,14 +111,18 @@ func TestLinuxBackendReadHonoursContext(t *testing.T) {
 	}
 }
 
-func TestLinuxBackendReadStubbed(t *testing.T) {
+// TestLinuxBackendReadStartFailureSurfaces uses a pipe-backed
+// backend to exercise the start-stream failure path: the URB
+// submit ioctl on a non-USB fd fails, ensureStream records the
+// error, and Read returns it without panicking.
+func TestLinuxBackendReadStartFailureSurfaces(t *testing.T) {
 	t.Parallel()
 
-	back := &linuxBackend{}
+	back := linuxBackendOnPipe(t)
 
 	count, err := back.Read(context.Background(), make([]byte, 16))
-	if !errors.Is(err, errReadNotImplemented) {
-		t.Fatalf("err = %v, want errReadNotImplemented", err)
+	if err == nil {
+		t.Fatal("expected start-stream error on pipe-backed backend, got nil")
 	}
 
 	if count != 0 {
