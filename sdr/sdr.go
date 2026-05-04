@@ -31,19 +31,36 @@ type Option func(*config)
 // config holds the resolved option values that Open hands to the backend.
 // It is unexported because callers should never construct a Receiver
 // without going through Open.
+//
+// Gain stages are stored individually so per-stage overrides (WithLNAGain
+// / WithMixerGain / WithVGAGain) can layer cleanly on top of the
+// convenience WithGain knob. Functional options apply in the order the
+// caller passed them — last write to a stage wins.
+//
+// autoGain, if true, replaces the per-stage values at Open time by
+// running the auto-tune search. The per-stage fields still capture
+// the post-tune state so callers can read them back via SignalStats
+// + tuner getters in a future iteration.
 type config struct {
 	centerFreqHz uint32
 	sampleRateHz uint32
-	gainTenthsDB int
 	deviceIndex  int
+
+	lnaGain   GainStage
+	mixerGain GainStage
+	vgaGain   GainStage
+
+	autoGain bool
 }
 
 func defaultConfig() config {
 	return config{
 		centerFreqHz: DefaultCenterFreqHz,
 		sampleRateHz: DefaultSampleRateHz,
-		gainTenthsDB: GainAGC,
 		deviceIndex:  0,
+		lnaGain:      AutoGain,
+		mixerGain:    AutoGain,
+		vgaGain:      AutoGain,
 	}
 }
 
@@ -61,11 +78,75 @@ func WithSampleRate(hz uint32) Option {
 	return func(c *config) { c.sampleRateHz = hz }
 }
 
-// WithGain pins the tuner gain in tenths of a dB. Pass GainAGC to delegate
-// to the tuner's automatic gain control. Real R860 dongles snap to a
-// discrete gain ladder; values between steps are quantised by the tuner.
+// WithGain is the librtlsdr-compatible single-knob gain control:
+// it walks an empirically-calibrated table of LNA + Mixer step
+// pairs to land as close to the requested tenths-of-a-dB target
+// as the silicon allows, then pins the VGA at a fixed mid-band
+// step (matches librtlsdr's r82xx_set_gain default).
+//
+// Pass GainAGC to hand all three stages back to the chip's AGC
+// loops (the configured default).
+//
+// For finer control, use WithLNAGain / WithMixerGain / WithVGAGain
+// after WithGain — per-stage options override the table lookup
+// for the corresponding stage.
 func WithGain(tenthsDB int) Option {
-	return func(c *config) { c.gainTenthsDB = tenthsDB }
+	return func(cfg *config) {
+		if tenthsDB == GainAGC {
+			cfg.lnaGain = AutoGain
+			cfg.mixerGain = AutoGain
+			cfg.vgaGain = AutoGain
+
+			return
+		}
+
+		lnaStep, mixerStep := librtlsdrGainSteps(tenthsDB)
+		cfg.lnaGain = ManualGainStep(lnaStep)
+		cfg.mixerGain = ManualGainStep(mixerStep)
+		cfg.vgaGain = ManualGainStep(librtlsdrManualVGAStep)
+	}
+}
+
+// WithLNAGain overrides the LNA gain stage. Pass AutoGain for AGC,
+// or ManualGainStep(0..15) to pin. Per-stage options layer on top
+// of WithGain; a later option wins.
+func WithLNAGain(stage GainStage) Option {
+	return func(c *config) { c.lnaGain = stage }
+}
+
+// WithMixerGain overrides the post-mixer-amplifier gain stage.
+// Same conventions as WithLNAGain.
+func WithMixerGain(stage GainStage) Option {
+	return func(c *config) { c.mixerGain = stage }
+}
+
+// WithVGAGain overrides the VGA stage. Pass AutoGain to leave the
+// VGA on the IF_AGC pin (the demod's DAGC then drives it), or
+// ManualGainStep(0..15) / VGAStepForCentiDB(centi) to pin.
+// VGA_CODE 0..15 maps to -12.0 dB through +40.5 dB in 3.5 dB
+// increments per R860 datasheet table 6-3.
+func WithVGAGain(stage GainStage) Option {
+	return func(c *config) { c.vgaGain = stage }
+}
+
+// WithAutoGain runs the auto-tune algorithm at Open time. The
+// algorithm pins Mixer and VGA at maximum, then walks the LNA
+// gain step downward until the chip's IF AGC signals it is no
+// longer severely over-gained (datasheet §8.1.5). Converges in
+// 1–3 iterations on most antenna chains.
+//
+// Layering: WithAutoGain takes precedence over any per-stage
+// option set earlier in the option list, since the search needs
+// a clean starting point. Per-stage options set *after*
+// WithAutoGain in the option list still apply (last-wins) and
+// disable auto-tune for those stages.
+func WithAutoGain() Option {
+	return func(c *config) {
+		c.autoGain = true
+		c.lnaGain = AutoGain
+		c.mixerGain = AutoGain
+		c.vgaGain = AutoGain
+	}
 }
 
 // WithDevice selects a receiver by zero-based enumeration index. The order
@@ -87,9 +168,27 @@ type Receiver struct {
 // backend is the OS-specific transport. usbfs_linux.go provides the real
 // implementation; usbfs_other.go returns ErrUnsupportedPlatform from
 // openBackend so that go test ./... still works on darwin dev hosts.
+//
+// DroppedSampleChunks reports how many sample chunks the streaming
+// path had to discard because the consumer fell behind. Exposed
+// through the interface (rather than via type assertion) so the
+// non-linux fallback can return a stable zero without callers
+// needing platform-conditional code.
+//
+// SignalStats reads the chip's AGC state on demand. Exposed
+// through the interface for the same reason as DroppedSampleChunks:
+// keeps callers free of platform-conditional code.
+//
+// AutoTuneGain runs the gain auto-tune algorithm against the
+// open device. Same rationale as the rest: per-platform
+// implementations supply the chip+tuner refs, callers see one
+// stable surface.
 type backend interface {
 	Read(ctx context.Context, p []byte) (int, error)
 	Close() error
+	DroppedSampleChunks() uint64
+	SignalStats() (SignalStats, error)
+	AutoTuneGain(ctx context.Context, opts AutoTuneOptions) (AutoTuneResult, error)
 }
 
 // Open enumerates RTL-SDR devices and opens the one at the configured
@@ -132,4 +231,52 @@ func (r *Receiver) Close() error {
 	}
 
 	return nil
+}
+
+// DroppedSampleChunks returns the cumulative count of sample
+// chunks the streaming path had to discard because the consumer
+// fell behind. A non-zero value over a long-running session
+// indicates the demodulator is slower than 2.4 MS/s and frames
+// are being missed; consider profiling the Process call or
+// reducing chunk-size pressure.
+func (r *Receiver) DroppedSampleChunks() uint64 {
+	return r.backend.DroppedSampleChunks()
+}
+
+// SignalStats reports the chip's analogue AGC state at the moment
+// of the call (RTL2832U datasheet §8.1.5). Useful for diagnostics
+// and as input to gain-tuning logic; see the SignalStats type for
+// scale and meaning.
+//
+// Sample stale and lock-volatile: the read is point-in-time, and
+// the chip's AGC takes a few hundred milliseconds to settle after
+// any gain or frequency change. Check AAGCLocked before drawing
+// conclusions, or average over a window via AutoTuneGain when the
+// signal source is bursty (ADS-B).
+func (r *Receiver) SignalStats() (SignalStats, error) {
+	stats, err := r.backend.SignalStats()
+	if err != nil {
+		return SignalStats{}, fmt.Errorf("sdr: signal stats: %w", err)
+	}
+
+	return stats, nil
+}
+
+// AutoTuneGain runs the gain auto-tune algorithm: pin Mixer and
+// VGA at maximum, walk the LNA gain step downward until the chip
+// stops signalling severe over-gain. Returns the converged
+// configuration and the IF AGC mean it observed there.
+//
+// Pass AutoTuneOptions{} for sensible defaults; override
+// individual fields for tighter or looser control. The call
+// blocks for as long as the algorithm runs (typically 1–3
+// seconds, max ~16 seconds if the LNA has to walk all the way to
+// zero).
+func (r *Receiver) AutoTuneGain(ctx context.Context, opts AutoTuneOptions) (AutoTuneResult, error) {
+	result, err := r.backend.AutoTuneGain(ctx, opts)
+	if err != nil {
+		return AutoTuneResult{}, fmt.Errorf("sdr: auto-tune gain: %w", err)
+	}
+
+	return result, nil
 }

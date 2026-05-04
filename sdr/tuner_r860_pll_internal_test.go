@@ -219,6 +219,23 @@ func TestComputePLLSettingsRejectsOutOfRange(t *testing.T) {
 	}
 }
 
+// TestComputePLLSettingsRejectsNintOutOfRange exercises the
+// post-pickMixDiv nint range check. With a tiny synthetic xtal
+// the integer-N value blows past r860NintMax even though the VCO
+// itself sits inside [1.77, 3.54] GHz, so pickMixDiv succeeds and
+// the second guard fires.
+func TestComputePLLSettingsRejectsNintOutOfRange(t *testing.T) {
+	t.Parallel()
+
+	// 1.77 GHz / (2 * 1 MHz) = 885, far above r860NintMax (76).
+	const tinyXtal uint32 = 1_000_000
+
+	_, err := computePLLSettings(1_090_000_000, tinyXtal, r860VCOPowerRef)
+	if !errors.Is(err, errR860FreqOutOfRange) {
+		t.Errorf("err = %v, want wrapping errR860FreqOutOfRange (nint > max)", err)
+	}
+}
+
 func TestComputePLLSettingsRejectsVCOFineTuneUnderflow(t *testing.T) {
 	t.Parallel()
 

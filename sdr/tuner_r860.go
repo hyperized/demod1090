@@ -14,9 +14,12 @@ import (
 // roughly 28 MHz to 1.766 GHz, with on-chip LNA, mixer, IF filter,
 // and PLL-driven local oscillator.
 //
-// The chip lives on the RTL2832U's I2C bus at 7-bit address 0x1a.
-// It is not addressable from the host directly — every write or
-// read passes through the demodulator's I2C repeater (see i2c.go).
+// The chip lives on the RTL2832U's I2C bus. The 7-bit slave address
+// is 0x1a; the 8-bit form (with the R/W bit appended) is 0x34, and
+// that's the form the demod's I2C engine wants in the USB control
+// transfer's wValue. It is not addressable from the host directly —
+// every write or read passes through the demodulator's I2C repeater
+// (see i2c.go).
 //
 // Why it's complicated
 // --------------------
@@ -53,22 +56,34 @@ import (
 // Pulled from osmocom librtlsdr's tuner_r82xx.c plus its header.
 // Refresh via the URL above whenever the upstream driver changes.
 const (
-	// r860I2CAddr is the tuner's 7-bit I2C address. librtlsdr lists
-	// it as 0x34 in 8-bit form (with the R/W bit); the chip's I2C
-	// engine takes the 7-bit form, so we shift right by one once.
-	r860I2CAddr uint8 = 0x1a
+	// r860I2CAddr is the value written into wValue on every USB
+	// control transfer that crosses the chip's I2C repeater to the
+	// tuner. It is the 8-bit form (7-bit slave address 0x1a shifted
+	// up by one to leave room for the R/W bit) — librtlsdr's
+	// R820T_I2C_ADDR. The chip's I2C engine ignores the LSB because
+	// the direction comes from the USB transfer itself; what matters
+	// is that the upper 7 bits land at 0x1a. Putting the un-shifted
+	// 0x1a here addresses 0x0d on the bus and stalls the endpoint.
+	r860I2CAddr uint8 = 0x34
 
 	// r860RegCount is the size of the tuner's register file
 	// (addresses 0x00..0x1f). The lower five are read-only chip-ID
 	// and status; the rest are programmable.
 	r860RegCount = 0x20
 
-	// r860ChipIDReg is the read-only register that returns
-	// r860ChipIDValue on every Rafael Micro tuner. Reading the
-	// expected value confirms the silicon is the family we know
-	// how to drive.
+	// r860ChipIDReg is the chip's read-only ID/version register
+	// (register R0 in the R860 datasheet). Per datasheet §6, R0
+	// returns a fixed reference value of 0x96 — its sole purpose is
+	// to confirm the I2C transport is reachable and the chip is in
+	// the Rafael Micro tuner family.
+	//
+	// r860ChipIDValue is that fixed reference, used post-bitrev:
+	// the chip transmits I2C reads LSB-first (datasheet §6 Read
+	// Mode), so the wire byte 0x69 reverses to 0x96 once readRegisters
+	// applies r860BitRev. A mismatch means the chip is silent, on the
+	// wrong I2C address, or not an R820T-family tuner at all.
 	r860ChipIDReg   uint8 = 0x00
-	r860ChipIDValue uint8 = 0x69
+	r860ChipIDValue uint8 = 0x96
 
 	// r860InitBaseReg is the lowest writable register. The init
 	// seed table writes a contiguous block from here to register
@@ -119,11 +134,23 @@ var r860InitValues = [r860InitWriteCount]uint8{
 	/* 0x1f */ 0xc0,
 }
 
-// ErrTunerNotPresent is returned when detection at the R820T/R860
-// I2C address either times out or yields a value that is not the
-// expected Rafael Micro family marker. The error message names the
-// dongle-identification commands so the user can confirm the
-// hardware before suspecting a software bug.
+// maxR860I2CMsgLen is the per-transaction byte cap for I2C writes
+// crossing the chip's repeater to the R820T/R860. It includes the
+// leading register-pointer byte, so the maximum number of register
+// values per transaction is maxR860I2CMsgLen - 1.
+//
+// 8 is the value librtlsdr's r82xx_config carries for the RTL-SDR
+// stack. Real silicon stalls (EPIPE) when a single I2C write
+// exceeds this — we hit that during the 27-byte init seed before
+// adding chunking. Smaller values would also work but waste USB
+// round-trips; 8 is the documented sweet spot.
+const maxR860I2CMsgLen = 8
+
+// ErrTunerNotPresent is returned when the chip-ID register does not
+// match the datasheet's fixed reference value (R0 = 0x96 per
+// datasheet §6, post-bitrev). Either the I2C transport is silent,
+// the slave address is wrong, or the dongle ships a different
+// tuner family (E4000 / FC0012 / FC0013) that needs its own driver.
 var ErrTunerNotPresent = errors.New(
 	"tuner: no Rafael Micro R820T/R860 detected on the chip's I2C bus " +
 		"(run `lsusb -d 0bda:` and check the dongle's marketing material — " +
@@ -186,9 +213,15 @@ func NewR860(transport i2cTransport, xtalHz uint32) (*R860, error) {
 // something derived from a chip-ID register.
 func (*R860) Name() string { return "R860" }
 
-// detect verifies the tuner identifies as Rafael Micro silicon.
-// Wraps the read in withRepeater so the chip's I2C bridge is open
-// only for the time the read needs.
+// detect verifies the tuner is a Rafael Micro R820T/R860 family
+// chip by reading the fixed reference value at R0 (0x96 per
+// datasheet §6). The transport-level bitrev is already applied by
+// readRegister, so a healthy chip returns 0x96 directly. Any other
+// value means either the I2C bus didn't reach the chip or this is
+// a different tuner family (E4000, FC0012, etc.).
+//
+// withRepeater opens the chip's I2C bridge only for the time the
+// read needs, then closes it again.
 func (t *R860) detect() error {
 	return t.withRepeater(func() error {
 		got, err := t.readRegister(r860ChipIDReg)
@@ -303,28 +336,37 @@ func (t *R860) writeRegisterMasked(reg, value, mask uint8) error {
 	return t.writeRegister(reg, updated)
 }
 
-// writeRegisters programs a contiguous range of registers in one
-// I2C transaction. The R860's auto-increment register pointer makes
-// this efficient: one bus transfer for the entire init seed table.
+// writeRegisters programs a contiguous range of registers, splitting
+// the payload across as many I2C transactions as the chip's per-
+// transaction byte cap requires (see maxR860I2CMsgLen). The R860's
+// auto-incrementing register pointer means we just bump the start
+// register for each chunk and the chip resumes where it left off.
 //
-// The shadow copy is updated atomically with the wire write so the
-// in-memory state matches what the silicon should hold; later
-// read-modify-write ops rely on this.
+// The shadow copy is updated chunk-by-chunk so a partial failure
+// still leaves the host's view consistent with whatever wire writes
+// did succeed.
 func (t *R860) writeRegisters(start uint8, values []uint8) error {
 	if int(start)+len(values) > r860RegCount {
 		return fmt.Errorf("%w: start=%#x len=%d, file size %d",
 			errR860RegRangeOutOfBounds, start, len(values), r860RegCount)
 	}
 
-	payload := make([]byte, 1+len(values))
-	payload[0] = start
-	copy(payload[1:], values)
+	const maxDataPerChunk = maxR860I2CMsgLen - 1 // one byte goes to the register pointer
 
-	if err := t.i2c.i2cWrite(r860I2CAddr, payload); err != nil {
-		return fmt.Errorf("r860: write %d regs starting at %#x: %w", len(values), start, err)
+	for offset := 0; offset < len(values); offset += maxDataPerChunk {
+		chunkLen := min(len(values)-offset, maxDataPerChunk)
+		chunkStart := start + uint8(offset) //nolint:gosec // offset bounded by r860RegCount (32) above.
+
+		payload := make([]byte, 1+chunkLen)
+		payload[0] = chunkStart
+		copy(payload[1:], values[offset:offset+chunkLen])
+
+		if err := t.i2c.i2cWrite(r860I2CAddr, payload); err != nil {
+			return fmt.Errorf("r860: write %d regs starting at %#x: %w", chunkLen, chunkStart, err)
+		}
+
+		copy(t.shadow[int(chunkStart):int(chunkStart)+chunkLen], values[offset:offset+chunkLen])
 	}
-
-	copy(t.shadow[int(start):int(start)+len(values)], values)
 
 	return nil
 }

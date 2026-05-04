@@ -44,8 +44,9 @@ func TestDefaultConfig(t *testing.T) {
 		t.Errorf("sampleRateHz = %d, want %d", cfg.sampleRateHz, DefaultSampleRateHz)
 	}
 
-	if cfg.gainTenthsDB != GainAGC {
-		t.Errorf("gainTenthsDB = %d, want %d", cfg.gainTenthsDB, GainAGC)
+	if cfg.lnaGain != AutoGain || cfg.mixerGain != AutoGain || cfg.vgaGain != AutoGain {
+		t.Errorf("default gain stages = (%+v, %+v, %+v), want all AutoGain",
+			cfg.lnaGain, cfg.mixerGain, cfg.vgaGain)
 	}
 
 	if cfg.deviceIndex != 0 {
@@ -75,14 +76,87 @@ func TestWithSampleRate(t *testing.T) {
 	}
 }
 
-func TestWithGain(t *testing.T) {
+func TestWithGainAGCResetsAllStages(t *testing.T) {
 	t.Parallel()
 
 	cfg := defaultConfig()
-	WithGain(420)(&cfg)
+	cfg.lnaGain = ManualGainStep(15)
+	cfg.mixerGain = ManualGainStep(15)
+	cfg.vgaGain = ManualGainStep(15)
 
-	if cfg.gainTenthsDB != 420 {
-		t.Fatalf("gainTenthsDB = %d, want 420", cfg.gainTenthsDB)
+	WithGain(GainAGC)(&cfg)
+
+	if cfg.lnaGain != AutoGain || cfg.mixerGain != AutoGain || cfg.vgaGain != AutoGain {
+		t.Errorf("AGC sentinel did not flip stages back to AutoGain: %+v %+v %+v",
+			cfg.lnaGain, cfg.mixerGain, cfg.vgaGain)
+	}
+}
+
+func TestWithGainResolvesTableEntry(t *testing.T) {
+	t.Parallel()
+
+	cfg := defaultConfig()
+	WithGain(420)(&cfg) // 42.0 dB target — within the librtlsdr ladder
+
+	if cfg.lnaGain.Auto || cfg.mixerGain.Auto {
+		t.Fatalf("WithGain(420) left a stage on Auto: lna=%+v mixer=%+v",
+			cfg.lnaGain, cfg.mixerGain)
+	}
+
+	if cfg.vgaGain.Auto || cfg.vgaGain.Step != librtlsdrManualVGAStep {
+		t.Errorf("VGA = %+v, want manual step %d", cfg.vgaGain, librtlsdrManualVGAStep)
+	}
+
+	if cfg.lnaGain.Step == 0 && cfg.mixerGain.Step == 0 {
+		t.Error("WithGain(420) resolved to (0, 0) — table walk likely no-op'd")
+	}
+}
+
+func TestWithAutoGainEnablesFlag(t *testing.T) {
+	t.Parallel()
+
+	cfg := defaultConfig()
+
+	// Pre-set per-stage manual values so we can confirm WithAutoGain
+	// resets them.
+	cfg.lnaGain = ManualGainStep(5)
+	cfg.mixerGain = ManualGainStep(5)
+	cfg.vgaGain = ManualGainStep(5)
+
+	WithAutoGain()(&cfg)
+
+	if !cfg.autoGain {
+		t.Error("autoGain = false, want true")
+	}
+
+	if cfg.lnaGain != AutoGain || cfg.mixerGain != AutoGain || cfg.vgaGain != AutoGain {
+		t.Errorf("stages not reset: lna=%+v mixer=%+v vga=%+v",
+			cfg.lnaGain, cfg.mixerGain, cfg.vgaGain)
+	}
+}
+
+func TestPerStageOptionsOverrideWithGain(t *testing.T) {
+	t.Parallel()
+
+	cfg := defaultConfig()
+
+	// WithGain first, then a per-stage override — last write wins.
+	WithGain(420)(&cfg)
+	WithLNAGain(AutoGain)(&cfg)
+	WithMixerGain(ManualGainStep(3))(&cfg)
+	WithVGAGain(VGAStepForCentiDB(2000))(&cfg) // +20.0 dB target
+
+	if !cfg.lnaGain.Auto {
+		t.Errorf("LNA = %+v, want AutoGain after override", cfg.lnaGain)
+	}
+
+	if cfg.mixerGain.Auto || cfg.mixerGain.Step != 3 {
+		t.Errorf("Mixer = %+v, want manual step 3", cfg.mixerGain)
+	}
+
+	// +20.0 dB is centi-dB 2000; vgaStepForCentiDB((2000) - (-1200)) / 350 = 9.
+	if cfg.vgaGain.Auto || cfg.vgaGain.Step != 9 {
+		t.Errorf("VGA = %+v, want manual step 9 (~+19.5 dB)", cfg.vgaGain)
 	}
 }
 
@@ -108,6 +182,26 @@ func TestPackUSBID(t *testing.T) {
 	}
 }
 
+// sysfs attribute filenames. Hoisted so tests that build partial
+// fixtures (missing busnum, devnum, etc.) reference the same
+// strings as fakeDevice's layout.
+const (
+	sysfsIDVendor  = "idVendor"
+	sysfsIDProduct = "idProduct"
+	sysfsBusnum    = "busnum"
+	sysfsDevnum    = "devnum"
+)
+
+// sysfs file *contents* used by the partial-entry / symlink
+// fixtures. Hoisted to defeat goconst (the same string body shows
+// up in three test bodies).
+const (
+	vidRealtekContent = "0bda\n"
+	pidRTL2838Content = "2838\n"
+	busnumOneContent  = "1\n"
+	devnumFourContent = "4\n"
+)
+
 // fakeDevice writes the four sysfs attribute files that readUSBDevice
 // requires under root/<name>. Helper centralises the file layout so
 // individual tests can focus on the behaviour they exercise. The bus
@@ -122,10 +216,10 @@ func fakeDevice(t *testing.T, root, name, vid, pid, dev string) {
 	}
 
 	files := map[string]string{
-		"idVendor":  vid,
-		"idProduct": pid,
-		"busnum":    "1",
-		"devnum":    dev,
+		sysfsIDVendor:  vid,
+		sysfsIDProduct: pid,
+		sysfsBusnum:    "1",
+		sysfsDevnum:    dev,
 	}
 
 	for f, content := range files {
@@ -229,6 +323,196 @@ func TestEnumerateRejectsMissingRoot(t *testing.T) {
 	}
 }
 
+// TestEnumerateFollowsSymlinks mirrors how /sys/bus/usb/devices is
+// laid out on real Linux: every entry is a symlink pointing into
+// /sys/devices/... rather than a real directory. Without this test
+// the enumerator passed CI on synthetic fixtures while finding zero
+// dongles on real hardware (DirEntry.IsDir() reports false for
+// symlinks).
+func TestEnumerateFollowsSymlinks(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+
+	// "Real" device dir lives outside the enumerator's root, just
+	// like /sys/devices/platform/... does on a real box.
+	realDev := filepath.Join(tmp, "real", "1-1.3")
+	if err := os.MkdirAll(realDev, 0o750); err != nil {
+		t.Fatalf("mkdir realDev: %v", err)
+	}
+
+	for name, content := range map[string]string{
+		sysfsIDVendor:  vidRealtekContent,
+		sysfsIDProduct: pidRTL2838Content,
+		sysfsBusnum:    busnumOneContent,
+		sysfsDevnum:    devnumFourContent,
+	} {
+		if err := os.WriteFile(filepath.Join(realDev, name), []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+
+	// The enumerator's root contains only a symlink — the layout
+	// /sys/bus/usb/devices actually has.
+	root := filepath.Join(tmp, "bus")
+	if err := os.MkdirAll(root, 0o750); err != nil {
+		t.Fatalf("mkdir root: %v", err)
+	}
+
+	if err := os.Symlink(realDev, filepath.Join(root, "1-1.3")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	devs, err := enumerate(root)
+	if err != nil {
+		t.Fatalf("enumerate: %v", err)
+	}
+
+	if len(devs) != 1 {
+		t.Fatalf("found %d devices via symlink, want 1", len(devs))
+	}
+
+	got := devs[0]
+	if got.vendorID != 0x0bda || got.productID != 0x2838 {
+		t.Errorf("VID:PID = %04x:%04x, want 0bda:2838", got.vendorID, got.productID)
+	}
+}
+
+// TestEnumerateSkipsDanglingSymlinks covers the os.Stat-error
+// branch in the symlink-aware filter. A dangling symlink (target
+// missing) must not abort the whole walk.
+func TestEnumerateSkipsDanglingSymlinks(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	if err := os.Symlink(filepath.Join(root, "nowhere"), filepath.Join(root, "1-1.9")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	devs, err := enumerate(root)
+	if err != nil {
+		t.Fatalf("enumerate: %v", err)
+	}
+
+	if len(devs) != 0 {
+		t.Errorf("found %d devices through dangling symlink, want 0", len(devs))
+	}
+}
+
+// TestEnumerateSkipsKnownVendorUnknownProduct exercises the
+// isKnownRTLSDR fall-through: matching VID, unfamiliar PID still
+// fails the device filter.
+func TestEnumerateSkipsKnownVendorUnknownProduct(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	// Realtek VID, but a product ID we don't recognise (RTL8821AU
+	// or similar non-DVB-T silicon).
+	fakeDevice(t, root, "1-5", "0bda", "8812", "7")
+
+	devs, err := enumerate(root)
+	if err != nil {
+		t.Fatalf("enumerate: %v", err)
+	}
+
+	if len(devs) != 0 {
+		t.Errorf("found %d devices; matching VID with unknown PID must not enumerate", len(devs))
+	}
+}
+
+// TestReadUSBDeviceMissingIDProduct hits readUSBDevice's
+// idProduct read-error branch (idVendor exists, idProduct
+// doesn't); enumerate's outer loop swallows the per-device error
+// and the directory is skipped.
+func TestReadUSBDeviceMissingIDProduct(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+
+	dir := filepath.Join(root, "1-6")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, sysfsIDVendor), []byte(vidRealtekContent), 0o600); err != nil {
+		t.Fatalf("write idVendor: %v", err)
+	}
+	// Skip idProduct, busnum, devnum entirely.
+
+	devs, err := enumerate(root)
+	if err != nil {
+		t.Fatalf("enumerate: %v", err)
+	}
+
+	if len(devs) != 0 {
+		t.Errorf("found %d devices; partial entries must not enumerate", len(devs))
+	}
+}
+
+// TestReadUSBDeviceMissingBusnum hits readUSBDevice's busnum read
+// error branch: idVendor + idProduct exist, busnum does not.
+func TestReadUSBDeviceMissingBusnum(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+
+	dir := filepath.Join(root, "1-7")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	for name, content := range map[string]string{
+		sysfsIDVendor:  vidRealtekContent,
+		sysfsIDProduct: pidRTL2838Content,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+
+	devs, err := enumerate(root)
+	if err != nil {
+		t.Fatalf("enumerate: %v", err)
+	}
+
+	if len(devs) != 0 {
+		t.Errorf("found %d devices; entry without busnum must not enumerate", len(devs))
+	}
+}
+
+// TestReadUSBDeviceMissingDevnum hits readUSBDevice's devnum read
+// error branch: idVendor + idProduct + busnum exist, devnum does
+// not.
+func TestReadUSBDeviceMissingDevnum(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+
+	dir := filepath.Join(root, "1-8")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	for name, content := range map[string]string{
+		sysfsIDVendor:  vidRealtekContent,
+		sysfsIDProduct: pidRTL2838Content,
+		sysfsBusnum:    busnumOneContent,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+
+	devs, err := enumerate(root)
+	if err != nil {
+		t.Fatalf("enumerate: %v", err)
+	}
+
+	if len(devs) != 0 {
+		t.Errorf("found %d devices; entry without devnum must not enumerate", len(devs))
+	}
+}
+
 func TestReadSizedUintRejectsBadHex(t *testing.T) {
 	t.Parallel()
 
@@ -264,12 +548,18 @@ var (
 // fakeBackend lets tests exercise the Receiver pass-through behaviour
 // without a real USB device. It captures whether Close has been called
 // so individual cases can assert that Close propagates without skipping
-// the inner backend.
+// the inner backend, and stubs DroppedSampleChunks / SignalStats so the
+// type satisfies the backend interface.
 type fakeBackend struct {
 	readErr     error
 	readN       int
 	closeErr    error
 	closeCalled bool
+	dropped     uint64
+	stats       SignalStats
+	statsErr    error
+	tuneResult  AutoTuneResult
+	tuneErr     error
 }
 
 func (f *fakeBackend) Read(_ context.Context, _ []byte) (int, error) {
@@ -280,6 +570,18 @@ func (f *fakeBackend) Close() error {
 	f.closeCalled = true
 
 	return f.closeErr
+}
+
+func (f *fakeBackend) DroppedSampleChunks() uint64 {
+	return f.dropped
+}
+
+func (f *fakeBackend) SignalStats() (SignalStats, error) {
+	return f.stats, f.statsErr
+}
+
+func (f *fakeBackend) AutoTuneGain(_ context.Context, _ AutoTuneOptions) (AutoTuneResult, error) {
+	return f.tuneResult, f.tuneErr
 }
 
 func TestReceiverReadDelegatesToBackend(t *testing.T) {
@@ -298,6 +600,24 @@ func TestReceiverReadDelegatesToBackend(t *testing.T) {
 	}
 }
 
+func TestReceiverReadSuccessPath(t *testing.T) {
+	t.Parallel()
+
+	// fake returns no error — covers Receiver.Read's no-error
+	// return; the error-wrap path is in TestReceiverReadDelegatesToBackend.
+	fake := &fakeBackend{readN: 12}
+	rcv := &Receiver{cfg: defaultConfig(), backend: fake}
+
+	count, err := rcv.Read(context.Background(), make([]byte, 16))
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+
+	if count != 12 {
+		t.Errorf("count = %d, want 12", count)
+	}
+}
+
 func TestReceiverCloseDelegatesToBackend(t *testing.T) {
 	t.Parallel()
 
@@ -310,5 +630,97 @@ func TestReceiverCloseDelegatesToBackend(t *testing.T) {
 
 	if !fake.closeCalled {
 		t.Error("backend Close was not called")
+	}
+}
+
+func TestReceiverCloseSuccessPath(t *testing.T) {
+	t.Parallel()
+
+	// Backend close returns nil — covers Receiver.Close's
+	// no-error path.
+	fake := &fakeBackend{}
+	rcv := &Receiver{cfg: defaultConfig(), backend: fake}
+
+	if err := rcv.Close(); err != nil {
+		t.Errorf("Close = %v, want nil", err)
+	}
+
+	if !fake.closeCalled {
+		t.Error("backend Close was not called")
+	}
+}
+
+func TestReceiverSignalStatsDelegates(t *testing.T) {
+	t.Parallel()
+
+	want := SignalStats{RFAGCValue: 1234, IFAGCValue: -567, AAGCLocked: true}
+
+	fake := &fakeBackend{stats: want}
+	rcv := &Receiver{cfg: defaultConfig(), backend: fake}
+
+	got, err := rcv.SignalStats()
+	if err != nil {
+		t.Fatalf("SignalStats: %v", err)
+	}
+
+	if got != want {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestReceiverSignalStatsWrapsBackendError(t *testing.T) {
+	t.Parallel()
+
+	fake := &fakeBackend{statsErr: errFakeRead}
+	rcv := &Receiver{cfg: defaultConfig(), backend: fake}
+
+	if _, err := rcv.SignalStats(); !errors.Is(err, errFakeRead) {
+		t.Errorf("err = %v, want wrapping errFakeRead", err)
+	}
+}
+
+func TestReceiverAutoTuneGainDelegates(t *testing.T) {
+	t.Parallel()
+
+	want := AutoTuneResult{
+		LNA:        ManualGainStep(12),
+		Mixer:      ManualGainStep(15),
+		VGA:        ManualGainStep(15),
+		FinalIFAGC: -1500,
+		Iterations: 4,
+	}
+
+	fake := &fakeBackend{tuneResult: want}
+	rcv := &Receiver{cfg: defaultConfig(), backend: fake}
+
+	got, err := rcv.AutoTuneGain(t.Context(), AutoTuneOptions{})
+	if err != nil {
+		t.Fatalf("AutoTuneGain: %v", err)
+	}
+
+	if got != want {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestReceiverAutoTuneGainWrapsBackendError(t *testing.T) {
+	t.Parallel()
+
+	fake := &fakeBackend{tuneErr: errFakeRead}
+	rcv := &Receiver{cfg: defaultConfig(), backend: fake}
+
+	if _, err := rcv.AutoTuneGain(t.Context(), AutoTuneOptions{}); !errors.Is(err, errFakeRead) {
+		t.Errorf("err = %v, want wrapping errFakeRead", err)
+	}
+}
+
+func TestReceiverDroppedSampleChunksDelegates(t *testing.T) {
+	t.Parallel()
+
+	fake := &fakeBackend{dropped: 1234}
+	rcv := &Receiver{cfg: defaultConfig(), backend: fake}
+
+	if got := rcv.DroppedSampleChunks(); got != 1234 {
+		t.Errorf("DroppedSampleChunks = %d, want 1234", got)
 	}
 }

@@ -168,3 +168,24 @@ func TestSetSampleRateWrapsControllerError(t *testing.T) {
 		t.Errorf("err = %v, want wrapping errFakeControlOut", err)
 	}
 }
+
+// TestSetSampleRateResetFailureSurfaces hits the error wrap on the
+// post-write soft-reset pulse: the rsamp_ratio writes succeed, but
+// the soft-reset bytes that follow them fail. SetSampleRate must
+// surface that error rather than silently returning the actual
+// rate.
+func TestSetSampleRateResetFailureSurfaces(t *testing.T) {
+	t.Parallel()
+
+	const failAfterWrites = 2 // 2 ratio writes succeed; 3rd onwards fail (the reset pulse)
+
+	mock := &countingController{
+		mockController: &mockController{inDefault: flushReadOK},
+		failAfter:      failAfterWrites,
+	}
+	chip := newRTL2832U(mock)
+
+	if _, err := chip.SetSampleRate(2_400_000); !errors.Is(err, errFakeControlOut) {
+		t.Errorf("err = %v, want wrapping errFakeControlOut", err)
+	}
+}

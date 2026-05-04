@@ -6,11 +6,12 @@ import (
 	"testing"
 )
 
-// fakeI2CDeviceAddr is the 7-bit I2C address used in i2c tests. It
-// matches the R820T/R860 family's address (0x1a) so the test
-// expectations line up with what the tuner driver will produce
-// later.
-const fakeI2CDeviceAddr uint8 = 0x1a
+// fakeI2CDeviceAddr is the wValue used in i2c tests. It matches
+// the R820T/R860 family's wire-form address (0x34 — the 7-bit
+// slave 0x1a shifted up by one to leave room for the R/W bit) so
+// the test expectations line up with what the tuner driver
+// produces.
+const fakeI2CDeviceAddr uint8 = 0x34
 
 func TestEnableI2CRepeater(t *testing.T) {
 	t.Parallel()
@@ -229,5 +230,33 @@ func TestI2CRepeaterWrapsControllerError(t *testing.T) {
 
 	if err := chip.disableI2CRepeater(); !errors.Is(err, errFakeControlOut) {
 		t.Errorf("disable err = %v, want wrapping errFakeControlOut", err)
+	}
+}
+
+// TestI2CReadRegisterWriteFailureSurfaces hits the read-pointer
+// write error path inside i2cReadRegister.
+func TestI2CReadRegisterWriteFailureSurfaces(t *testing.T) {
+	t.Parallel()
+
+	mock := &mockController{outErr: errFakeControlOut}
+	chip := newRTL2832U(mock)
+
+	if _, err := chip.i2cReadRegister(fakeI2CDeviceAddr, 0x05); !errors.Is(err, errFakeControlOut) {
+		t.Errorf("err = %v, want wrapping errFakeControlOut", err)
+	}
+}
+
+// TestI2CReadRegisterReadFailureSurfaces hits the read-byte error
+// path: the write of the register pointer succeeds, the read
+// fails. Tests that the error path threads through both
+// transactions correctly.
+func TestI2CReadRegisterReadFailureSurfaces(t *testing.T) {
+	t.Parallel()
+
+	mock := &mockController{inErr: errFakeControlIn}
+	chip := newRTL2832U(mock)
+
+	if _, err := chip.i2cReadRegister(fakeI2CDeviceAddr, 0x05); !errors.Is(err, errFakeControlIn) {
+		t.Errorf("err = %v, want wrapping errFakeControlIn", err)
 	}
 }

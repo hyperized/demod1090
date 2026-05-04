@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -86,6 +87,18 @@ type linuxBackend struct {
 	dev   *os.File
 	iface uint32
 
+	// chip is retained so post-Open methods (SignalStats,
+	// AutoTuneGain, runtime register reads) can drive the same
+	// controller that opened the device. The chip's `ctrl` field
+	// is this backend; the back-reference is intentional.
+	chip *rtl2832u
+
+	// tuner is retained for the same reason: AutoTuneGain calls
+	// SetLNAGain/SetMixerGain/SetVGAGain on it during the
+	// gradient-descent loop, so runtime gain re-tuning needs to
+	// reach the same instance Open built.
+	tuner Tuner
+
 	mu     sync.Mutex
 	closed bool
 
@@ -114,22 +127,56 @@ func openBackend(cfg config) (backend, error) {
 //
 //nolint:ireturn // backend is the polymorphic seam between platform builds.
 func openBackendWithSysfs(cfg config, root string) (backend, error) {
+	usb, err := selectDevice(cfg, root)
+	if err != nil {
+		return nil, err
+	}
+
+	device, err := claimUSBDevice(usb)
+	if err != nil {
+		return nil, err
+	}
+
+	back := &linuxBackend{dev: device, iface: 0}
+	back.chip = newRTL2832U(back)
+
+	if err := configureChipAndTuner(cfg, usb, back); err != nil {
+		_ = back.Close()
+
+		return nil, err
+	}
+
+	if cfg.autoGain {
+		if err := runAutoTuneAtOpen(back); err != nil {
+			_ = back.Close()
+
+			return nil, err
+		}
+	}
+
+	return back, nil
+}
+
+// selectDevice resolves the requested device index against the
+// sysfs enumeration, returning the matching usbDevice or a
+// helpful error if the index is invalid or no dongle was found.
+func selectDevice(cfg config, root string) (usbDevice, error) {
 	devs, err := enumerate(root)
 	if err != nil {
 		// Some container or chroot environments lack /sys; surfacing that
 		// as ErrNoDevice keeps callers' error handling uniform with the
 		// "no dongle plugged in" case.
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf(
+			return usbDevice{}, fmt.Errorf(
 				"%w: sysfs %q missing (mount /sys, or run the container with --privileged)",
 				ErrNoDevice, root)
 		}
 
-		return nil, err
+		return usbDevice{}, err
 	}
 
 	if len(devs) == 0 {
-		return nil, fmt.Errorf(
+		return usbDevice{}, fmt.Errorf(
 			"%w: no matching dongles in %s "+
 				"(run `lsusb -d 0bda:` to confirm the dongle is connected; "+
 				"unrecognised clones need an entry added to rtlsdrUSBIDs)",
@@ -137,13 +184,18 @@ func openBackendWithSysfs(cfg config, root string) (backend, error) {
 	}
 
 	if cfg.deviceIndex < 0 || cfg.deviceIndex >= len(devs) {
-		return nil, fmt.Errorf(
+		return usbDevice{}, fmt.Errorf(
 			"%w: index=%d but only %d dongle(s) enumerated; valid range is 0..%d",
 			ErrNoDevice, cfg.deviceIndex, len(devs), len(devs)-1)
 	}
 
-	usb := devs[cfg.deviceIndex]
+	return devs[cfg.deviceIndex], nil
+}
 
+// claimUSBDevice opens the dongle's /dev/bus/usb/... node and
+// claims its interface 0. On claim failure the file descriptor is
+// closed so the kernel doesn't keep the device pinned.
+func claimUSBDevice(usb usbDevice) (*os.File, error) {
 	device, err := os.OpenFile(usb.devNode, os.O_RDWR, 0)
 	if err != nil {
 		return nil, wrapOpenError(usb.devNode, err)
@@ -158,42 +210,98 @@ func openBackendWithSysfs(cfg config, root string) (backend, error) {
 		return nil, wrapClaimError(usb, err)
 	}
 
-	back := &linuxBackend{dev: device, iface: 0}
+	return device, nil
+}
 
-	chip := newRTL2832U(back)
+// configureChipAndTuner runs the post-claim init sequence: chip
+// init, sample-rate, tuner attach + centre-freq lock, gain config,
+// and EP-A FIFO arm. Each error wraps with a contextual message
+// pointing at the failing step.
+func configureChipAndTuner(cfg config, usb usbDevice, back *linuxBackend) error {
+	chip := back.chip
 	if err := chip.Init(); err != nil {
 		// The chip rejected baseband init. Most often the dongle is
 		// stuck in DVB-T mode from a prior session; closing the
 		// handle and reopening usually clears it.
-		_ = back.Close()
-
-		return nil, fmt.Errorf("sdr: %w (try unplug+replug, or `usbreset %s`)", err, usb.devNode)
+		return fmt.Errorf("sdr: %w (try unplug+replug, or `usbreset %s`)", err, usb.devNode)
 	}
 
 	if _, err := chip.SetSampleRate(cfg.sampleRateHz); err != nil {
-		_ = back.Close()
-
-		return nil, fmt.Errorf("sdr: configure sample rate: %w", err)
+		return fmt.Errorf("sdr: configure sample rate: %w", err)
 	}
 
 	tuner, err := NewR860(chip, referenceClockHz)
 	if err != nil {
-		_ = back.Close()
-
-		return nil, fmt.Errorf("sdr: attach tuner: %w", err)
+		return fmt.Errorf("sdr: attach tuner: %w", err)
 	}
 
-	if err := chip.SetCenterFreq(cfg.centerFreqHz, tuner); err != nil {
-		_ = back.Close()
+	back.tuner = tuner
 
-		return nil, fmt.Errorf(
+	if err := chip.SetCenterFreq(cfg.centerFreqHz, tuner); err != nil {
+		return fmt.Errorf(
 			"sdr: configure centre frequency to %d Hz: %w "+
 				"(check the requested RF is within the tuner's 28 MHz..1.766 GHz range, "+
 				"and that antenna/cable losses leave enough signal for PLL lock)",
 			cfg.centerFreqHz, err)
 	}
 
-	return back, nil
+	if err := applyTunerGain(tuner, cfg); err != nil {
+		return fmt.Errorf("sdr: configure tuner gain: %w", err)
+	}
+
+	// initUSB left EPA_CTL in the halt state; flip it to run before
+	// the first bulk read so the kernel doesn't get EPIPE.
+	if err := chip.ResetSampleBuffer(); err != nil {
+		return fmt.Errorf("sdr: reset sample buffer: %w", err)
+	}
+
+	return nil
+}
+
+// runAutoTuneAtOpen executes the auto-tune algorithm during the
+// open flow and logs its converged configuration to stderr via
+// stdlib `log`. Extracted to keep openBackendWithSysfs's cyclomatic
+// complexity within revive's threshold.
+//
+// Open does not currently take a context, so the auto-tune runs
+// against a background context — meaning the caller cannot
+// cancel a tune mid-flight. The algorithm self-bounds at 16
+// iterations (~16 seconds), so the worst case is bounded.
+func runAutoTuneAtOpen(back *linuxBackend) error {
+	//nolint:contextcheck // Open API has no ctx; algorithm self-bounds at ~16s.
+	result, err := back.AutoTuneGain(context.Background(), AutoTuneOptions{})
+	if err != nil {
+		return fmt.Errorf("sdr: auto-tune gain: %w", err)
+	}
+
+	log.Printf(
+		"sdr: auto-tune converged: LNA=step%d Mixer=step%d VGA=step%d "+
+			"if_agc_mean=%d iterations=%d",
+		result.LNA.Step, result.Mixer.Step, result.VGA.Step,
+		result.FinalIFAGC, result.Iterations,
+	)
+
+	return nil
+}
+
+// applyTunerGain pushes the resolved per-stage gain configuration
+// down to the Tuner. Each stage is programmed independently so a
+// later iteration that exposes per-stage retuning at runtime can
+// reuse the same Tuner methods.
+func applyTunerGain(tuner Tuner, cfg config) error {
+	if err := tuner.SetLNAGain(cfg.lnaGain); err != nil {
+		return fmt.Errorf("LNA: %w", err)
+	}
+
+	if err := tuner.SetMixerGain(cfg.mixerGain); err != nil {
+		return fmt.Errorf("mixer: %w", err)
+	}
+
+	if err := tuner.SetVGAGain(cfg.vgaGain); err != nil {
+		return fmt.Errorf("VGA: %w", err)
+	}
+
+	return nil
 }
 
 // wrapOpenError translates an os.OpenFile failure on /dev/bus/usb/...
@@ -342,9 +450,23 @@ func (b *linuxBackend) Close() error {
 	return firstErr
 }
 
-// DroppedURBs returns the cumulative count of sample chunks the
-// stream had to drop because the consumer fell behind. Useful for
-// production diagnostics; safe to call from any goroutine.
-func (b *linuxBackend) DroppedURBs() uint64 {
+// DroppedSampleChunks satisfies the backend interface; see the
+// method's doc on the public Receiver type for behaviour.
+func (b *linuxBackend) DroppedSampleChunks() uint64 {
 	return b.droppedURBs.Load()
+}
+
+// SignalStats satisfies the backend interface; see Receiver.SignalStats
+// for documentation. The page-3 reads are USB control transfers, not
+// I/Os against the streaming bulk endpoint, so they are safe to
+// issue concurrently with active sample streaming.
+func (b *linuxBackend) SignalStats() (SignalStats, error) {
+	return b.chip.readSignalStats()
+}
+
+// AutoTuneGain satisfies the backend interface. Runs the
+// gradient-descent search defined in autotune.go against the
+// retained tuner and the demod's AGC readback registers.
+func (b *linuxBackend) AutoTuneGain(ctx context.Context, opts AutoTuneOptions) (AutoTuneResult, error) {
+	return autoTuneGain(ctx, b.tuner, b, opts)
 }

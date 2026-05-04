@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/hyperized/demod1090/beast"
 	"github.com/hyperized/demod1090/demod"
@@ -34,17 +35,34 @@ const readChunkSize = 32 * 1024
 // version is overridden at link time with -ldflags "-X main.version=...".
 var version = "0.0.0-dev"
 
+// gainStageFlag is the magic value that means "leave this stage on
+// AGC". Negative numbers are rejected by R860 step validation, so
+// reusing -1 (which is also sdr.GainAGC) is unambiguous.
+const gainStageFlagAGC = -1
+
 // config holds the parsed CLI flags. Pulling them into a struct
 // keeps run() tractable and lets parseConfig be tested in
 // isolation without spinning up a flag parser per test case.
 type config struct {
-	showVersion  bool
-	centerFreqHz uint32
-	sampleRateHz uint32
-	deviceIndex  int
-	gainTenthsDB int
-	beastOutput  bool
+	showVersion    bool
+	centerFreqHz   uint32
+	sampleRateHz   uint32
+	deviceIndex    int
+	gainTenthsDB   int
+	lnaGainStep    int // -1 = inherit from --gain / AGC
+	mixerGainStep  int
+	vgaGainStep    int
+	vgaGainCentiDB int // alternative to vgaGainStep; -32768 = unset
+	beastOutput    bool
+	probeStats     bool
+	autoGain       bool
 }
+
+// vgaGainCentiDBUnset is the sentinel that distinguishes "user did
+// not pass --vga-gain-db" from "user passed 0". We can't use a
+// boolean flag for free here — flag.IntVar covers it with a
+// distinct out-of-range default.
+const vgaGainCentiDBUnset = -32768
 
 // parseConfig wires the Go flag package to a config. Returns the
 // parsed config plus any flag.Parse error (caller maps to exit
@@ -64,8 +82,23 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 	flagSet.Uint64Var(&center, "center-freq", uint64(sdr.DefaultCenterFreqHz), "centre frequency in Hz")
 	flagSet.Uint64Var(&rate, "sample-rate", uint64(sdr.DefaultSampleRateHz), "sample rate in Hz")
 	flagSet.IntVar(&cfg.deviceIndex, "device", 0, "device index (0 = first dongle)")
-	flagSet.IntVar(&cfg.gainTenthsDB, "gain", sdr.GainAGC, "tuner gain in tenths of dB; -1 for AGC")
+	flagSet.IntVar(&cfg.gainTenthsDB, "gain", sdr.GainAGC,
+		"librtlsdr-style tuner gain in tenths of dB (e.g. 496 for 49.6 dB); -1 = AGC")
+	flagSet.IntVar(&cfg.lnaGainStep, "lna-gain", gainStageFlagAGC,
+		"LNA gain step 0..15 (overrides --gain); -1 = AGC")
+	flagSet.IntVar(&cfg.mixerGainStep, "mix-gain", gainStageFlagAGC,
+		"mixer gain step 0..15 (overrides --gain); -1 = AGC")
+	flagSet.IntVar(&cfg.vgaGainStep, "vga-gain", gainStageFlagAGC,
+		"VGA gain step 0..15 (overrides --gain and --vga-gain-db); -1 = AGC")
+	flagSet.IntVar(&cfg.vgaGainCentiDB, "vga-gain-db", vgaGainCentiDBUnset,
+		"VGA gain target in centi-dB (e.g. 200 for +2.00 dB); range -1200..+4050")
 	flagSet.BoolVar(&cfg.beastOutput, "beast", false, "emit Mode-S Beast format on stdout (default: hex)")
+	flagSet.BoolVar(&cfg.autoGain, "auto-gain", false,
+		"run the auto-tune algorithm at Open: pin Mixer/VGA at max, walk LNA "+
+			"down until the chip's IF AGC stops demanding aggressive attenuation. "+
+			"Overrides --gain and the per-stage flags.")
+	flagSet.BoolVar(&cfg.probeStats, "probe-stats", false,
+		"open the device, wait for AGC lock, print signal stats to stderr, and exit")
 
 	if err := flagSet.Parse(args); err != nil {
 		return cfg, fmt.Errorf("flag parse: %w", err)
@@ -75,6 +108,53 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 	cfg.sampleRateHz = uint32(rate)   //nolint:gosec // sample rate ≤ 3.2 MS/s, fits uint32.
 
 	return cfg, nil
+}
+
+// gainOptions converts the parsed CLI flags to the ordered slice
+// of sdr.Options that produces the requested gain configuration.
+// Resolution order matches functional-options last-wins semantics:
+//
+//  1. WithGain (librtlsdr-style ladder; AGC if cfg.gainTenthsDB == GainAGC).
+//  2. WithLNAGain / WithMixerGain  if --lna-gain / --mix-gain were set.
+//  3. WithVGAGain  if --vga-gain (raw step) or --vga-gain-db (centi-dB).
+//
+// --vga-gain wins over --vga-gain-db when both are set so the more
+// precise option wins. Unset stage flags inherit from step 1.
+func gainOptions(cfg config) []sdr.Option {
+	// --auto-gain takes precedence over every other gain flag:
+	// the search produces its own per-stage configuration, so
+	// layering --gain or --lna-gain on top would be undefined.
+	if cfg.autoGain {
+		return []sdr.Option{sdr.WithAutoGain()}
+	}
+
+	// At most: 1 base WithGain + 3 per-stage overrides.
+	const maxGainOpts = 4
+
+	opts := make([]sdr.Option, 0, maxGainOpts)
+	opts = append(opts, sdr.WithGain(cfg.gainTenthsDB))
+
+	if cfg.lnaGainStep != gainStageFlagAGC {
+		stage := sdr.ManualGainStep(uint8(cfg.lnaGainStep)) //nolint:gosec // bounded by ManualGainStep clamp.
+		opts = append(opts, sdr.WithLNAGain(stage))
+	}
+
+	if cfg.mixerGainStep != gainStageFlagAGC {
+		stage := sdr.ManualGainStep(uint8(cfg.mixerGainStep)) //nolint:gosec // bounded by ManualGainStep clamp.
+		opts = append(opts, sdr.WithMixerGain(stage))
+	}
+
+	switch {
+	case cfg.vgaGainStep != gainStageFlagAGC:
+		stage := sdr.ManualGainStep(uint8(cfg.vgaGainStep)) //nolint:gosec // bounded by ManualGainStep clamp.
+		opts = append(opts, sdr.WithVGAGain(stage))
+	case cfg.vgaGainCentiDB != vgaGainCentiDBUnset:
+		opts = append(opts, sdr.WithVGAGain(sdr.VGAStepForCentiDB(cfg.vgaGainCentiDB)))
+	default:
+		// No VGA-specific override; the WithGain step (or AGC default) covers it.
+	}
+
+	return opts
 }
 
 // run is the real entry point — main() just calls os.Exit(run(...))
@@ -95,20 +175,142 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
+	if cfg.probeStats {
+		return probeSignalStats(ctx, cfg, stderr)
+	}
+
 	return runStream(ctx, cfg, stdout, stderr)
 }
 
-// runStream is the hardware-touching path. Tests don't drive it
-// directly (no real dongle on CI); on platforms without an SDR
-// backend it returns 1 after sdr.Open's helpful-error wrap
-// surfaces ErrUnsupportedPlatform / ErrNoDevice on stderr.
-func runStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int {
-	rcv, err := sdr.Open(
+// agcSettleDelay is how long we wait between Open and reading
+// SignalStats so the chip's analogue AGC has a chance to lock.
+// The chip's loop_gain default (20) is conservative — librtlsdr
+// observed ~200 ms is enough for a stable read on cold opens, so
+// 500 ms is comfortable headroom.
+const agcSettleDelay = 500 * time.Millisecond
+
+// probeSignalStats opens the device with the requested gain
+// configuration, waits for the chip's AGC to settle, samples
+// SignalStats `probeStatsSamples` times at `probeStatsInterval`
+// apart, and prints both the mean and the spread (min/max) of
+// each AGC value to stderr. Single-shot reads are noisy — ADS-B
+// is bursty so the AGC hunts — and the auto-tune metric we'll
+// drive off these values uses the average too.
+func probeSignalStats(ctx context.Context, cfg config, stderr io.Writer) int {
+	const (
+		probeStatsSamples  = 16
+		probeStatsInterval = 30 * time.Millisecond
+	)
+
+	gain := gainOptions(cfg)
+	opts := make([]sdr.Option, 0, 3+len(gain))
+	opts = append(opts,
 		sdr.WithCenterFreq(cfg.centerFreqHz),
 		sdr.WithSampleRate(cfg.sampleRateHz),
 		sdr.WithDevice(cfg.deviceIndex),
-		sdr.WithGain(cfg.gainTenthsDB),
 	)
+	opts = append(opts, gain...)
+
+	//nolint:contextcheck // sdr.Open does not take a ctx; the auto-tune path self-bounds.
+	rcv, err := sdr.Open(opts...)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "demod1090: open: %v\n", err)
+
+		return 1
+	}
+
+	defer func() {
+		if cerr := rcv.Close(); cerr != nil {
+			_, _ = fmt.Fprintf(stderr, "demod1090: close: %v\n", cerr)
+		}
+	}()
+
+	select {
+	case <-ctx.Done():
+		return 0
+	case <-time.After(agcSettleDelay):
+	}
+
+	rfSum, ifSum := 0, 0
+	rfMin, ifMin := int(maxInt16), int(maxInt16)
+	rfMax, ifMax := int(minInt16), int(minInt16)
+	locks := 0
+
+	for range probeStatsSamples {
+		stats, err := rcv.SignalStats()
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "demod1090: signal stats: %v\n", err)
+
+			return 1
+		}
+
+		rfSum += int(stats.RFAGCValue)
+		ifSum += int(stats.IFAGCValue)
+
+		rfMin = min(rfMin, int(stats.RFAGCValue))
+		rfMax = max(rfMax, int(stats.RFAGCValue))
+		ifMin = min(ifMin, int(stats.IFAGCValue))
+		ifMax = max(ifMax, int(stats.IFAGCValue))
+
+		if stats.AAGCLocked {
+			locks++
+		}
+
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-time.After(probeStatsInterval):
+		}
+	}
+
+	_, _ = fmt.Fprintf(stderr,
+		"signal_stats samples=%d rf_agc_mean=%d rf_agc_min=%d rf_agc_max=%d "+
+			"if_agc_mean=%d if_agc_min=%d if_agc_max=%d locked=%d/%d\n",
+		probeStatsSamples,
+		rfSum/probeStatsSamples, rfMin, rfMax,
+		ifSum/probeStatsSamples, ifMin, ifMax,
+		locks, probeStatsSamples)
+
+	return 0
+}
+
+// AGC value bounds, expressed as Go int constants so probeSignalStats
+// can seed running min/max accumulators without importing math.
+const (
+	minInt16 = -1 << 15
+	maxInt16 = 1<<15 - 1
+)
+
+// sampleReader is the subset of *sdr.Receiver runStream consumes
+// once the device is open. Defining it here lets streamFrames take
+// a mock so the demod/output loop can be tested without real
+// silicon — the only hardware-required code stays inside runStream
+// itself.
+type sampleReader interface {
+	Read(ctx context.Context, p []byte) (int, error)
+}
+
+// processFunc maps an IQ chunk to demodulated frames. Production
+// passes demod.Demodulator.Process; tests inject a closure that
+// returns canned frames so the output branches can run without
+// synthesising real IQ waveforms.
+type processFunc func(iq []byte) []demod.Frame
+
+// runStream is the hardware-touching path. On hosts without an SDR
+// backend it returns 1 after sdr.Open's helpful-error wrap surfaces
+// ErrUnsupportedPlatform / ErrNoDevice on stderr.
+func runStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int {
+	gain := gainOptions(cfg)
+	opts := make([]sdr.Option, 0, 3+len(gain))
+	opts = append(opts,
+		sdr.WithCenterFreq(cfg.centerFreqHz),
+		sdr.WithSampleRate(cfg.sampleRateHz),
+		sdr.WithDevice(cfg.deviceIndex),
+	)
+	opts = append(opts, gain...)
+
+	//nolint:contextcheck // sdr.Open does not take a ctx; the auto-tune path self-bounds.
+	rcv, err := sdr.Open(opts...)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "demod1090: open: %v\n", err)
 
@@ -123,6 +325,16 @@ func runStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int {
 
 	dem := demod.New(demod.WithSampleRate(cfg.sampleRateHz))
 
+	return streamFrames(ctx, rcv, dem.Process, cfg, stdout, stderr)
+}
+
+// streamFrames runs the read-demodulate-emit loop after the device
+// is open. Returns 0 on context cancellation (clean shutdown) and 1
+// on any non-cancel read error.
+func streamFrames(
+	ctx context.Context, rcv sampleReader, process processFunc,
+	cfg config, stdout, stderr io.Writer,
+) int {
 	iqBuf := make([]byte, readChunkSize)
 	encodeBuf := make([]byte, 0, beast.FramedSize(demod.LongFrameBytes))
 
@@ -138,7 +350,7 @@ func runStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int {
 			return 1
 		}
 
-		for _, frame := range dem.Process(iqBuf[:count]) {
+		for _, frame := range process(iqBuf[:count]) {
 			if cfg.beastOutput {
 				encodeBuf = encodeBeastFrame(encodeBuf[:0], frame, stderr)
 				if encodeBuf == nil {

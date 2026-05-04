@@ -94,12 +94,24 @@ func enumerate(root string) ([]usbDevice, error) {
 
 	out := make([]usbDevice, 0, len(entries))
 
-	for _, e := range entries {
-		if !e.IsDir() || strings.Contains(e.Name(), ":") {
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ":") {
 			continue
 		}
 
-		dev, err := readUSBDevice(filepath.Join(root, e.Name()))
+		// Real /sys/bus/usb/devices entries are symlinks pointing into
+		// /sys/devices/...; DirEntry.IsDir() reports false for symlinks
+		// even when the target is a directory, so the early-exit check
+		// has to follow links via os.Stat. Tests using real directories
+		// still pass — Stat treats them as directories too.
+		entryPath := filepath.Join(root, entry.Name())
+
+		info, err := os.Stat(entryPath)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+
+		dev, err := readUSBDevice(entryPath)
 		if err != nil {
 			// Hotplug races and partial nodes are common; ignore silently
 			// rather than failing the whole walk.

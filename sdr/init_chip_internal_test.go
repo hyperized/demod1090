@@ -2,6 +2,7 @@ package sdr
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 )
@@ -135,6 +136,25 @@ func TestPackFIRCoefficientsNegativeBottomTaps(t *testing.T) {
 	}
 }
 
+// TestMustPackFIRCoefficientsPanicsOnBadInput exercises the
+// programming-error guard mustPackFIRCoefficients exposes for the
+// package-init path. The success path is already exercised every
+// time the package loads.
+func TestMustPackFIRCoefficientsPanicsOnBadInput(t *testing.T) {
+	t.Parallel()
+
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("expected panic, got none")
+		}
+	}()
+
+	taps := defaultFIRCoefficients
+	taps[0] = 200 // outside int8 range — must trigger the panic guard
+
+	mustPackFIRCoefficients(taps)
+}
+
 // initPhaseCase is the table row for TestInitPhases. Hoisted to a
 // type so the table can live as a package var (keeping the test
 // function's body short enough for revive's function-length).
@@ -191,8 +211,8 @@ var initPhaseCases = func() []initPhaseCase {
 		{"disableDemodAGC", (*rtl2832u).disableDemodAGC, []capturedCall{
 			wantWrite(encodeDemodAddr(0x11), pg1, 0x00),
 		}},
-		{"disableRFIFAGC", (*rtl2832u).disableRFIFAGC, []capturedCall{
-			wantWrite(encodeDemodAddr(0x04), pg1, 0x00),
+		{"enableRFIFAGC", (*rtl2832u).enableRFIFAGC, []capturedCall{
+			wantWrite(encodeDemodAddr(0x04), pg1, 0xc8),
 		}},
 		{"disablePIDFilter", (*rtl2832u).disablePIDFilter, []capturedCall{
 			wantWrite(encodeDemodAddr(0x61), pg0, 0x60),
@@ -295,5 +315,136 @@ func TestRTL2832UInitErrorPropagates(t *testing.T) {
 	err := chip.Init()
 	if !errors.Is(err, errFakeControlOut) {
 		t.Errorf("err = %v, want wrapping errFakeControlOut", err)
+	}
+}
+
+// TestInitPhasesPropagateError exercises every init phase's error
+// path by injecting a controller failure on every OUT transfer.
+// Each phase wraps its own writes; calling them with a failing
+// controller hits the per-phase error-propagation branch that the
+// happy-path TestInitPhases doesn't reach.
+func TestInitPhasesPropagateError(t *testing.T) {
+	t.Parallel()
+
+	for _, phase := range initPhaseCases {
+		t.Run(phase.name, func(t *testing.T) {
+			t.Parallel()
+
+			mock := &mockController{outErr: errFakeControlOut, inDefault: flushReadOK}
+			chip := newRTL2832U(mock)
+
+			err := phase.run(chip)
+			if !errors.Is(err, errFakeControlOut) {
+				t.Errorf("err = %v, want wrapping errFakeControlOut", err)
+			}
+		})
+	}
+}
+
+// TestInitUSBLaterWriteFailures covers initUSB's second and third
+// writes: the first writeByte succeeds, then the next writeWord
+// fails (stage 1) or the second writeWord fails (stage 2).
+// Phase-level "fail every write" tests only hit the first.
+func TestInitUSBLaterWriteFailures(t *testing.T) {
+	t.Parallel()
+
+	for stage := 1; stage <= 2; stage++ {
+		t.Run(fmt.Sprintf("after_%d", stage), func(t *testing.T) {
+			t.Parallel()
+
+			mock := &countingController{
+				mockController: &mockController{inDefault: flushReadOK},
+				failAfter:      stage,
+			}
+			chip := newRTL2832U(mock)
+
+			if err := chip.initUSB(); !errors.Is(err, errFakeControlOut) {
+				t.Errorf("stage %d: err = %v, want wrapping errFakeControlOut", stage, err)
+			}
+		})
+	}
+}
+
+// TestWriteDefaultFIRMidLoopFailure covers the loop-iteration
+// error path inside writeDefaultFIR: the first few register
+// writes succeed; the failure lands somewhere in the middle of
+// the 20-byte FIR table.
+func TestWriteDefaultFIRMidLoopFailure(t *testing.T) {
+	t.Parallel()
+
+	mock := &countingController{
+		mockController: &mockController{inDefault: flushReadOK},
+		failAfter:      5, // 5 FIR bytes go through; the 6th fails
+	}
+	chip := newRTL2832U(mock)
+
+	if err := chip.writeDefaultFIR(); !errors.Is(err, errFakeControlOut) {
+		t.Errorf("err = %v, want wrapping errFakeControlOut", err)
+	}
+}
+
+// TestResetSampleBufferIssuesHaltRunAndSyncTrigger pins down the
+// librtlsdr-equivalent stream-arm sequence: EPA_CTL halt + run on
+// the USB block, followed by the page-0 demod soft-reset pulse
+// that triggers sync mode and flushes the demod's sample FIFO.
+func TestResetSampleBufferIssuesHaltRunAndSyncTrigger(t *testing.T) {
+	t.Parallel()
+
+	mock := &mockController{inDefault: flushReadOK}
+	chip := newRTL2832U(mock)
+
+	if err := chip.ResetSampleBuffer(); err != nil {
+		t.Fatalf("ResetSampleBuffer: %v", err)
+	}
+
+	got := writesOnly(mock.calls)
+	usbIdx := blockIdx(chipBlockUSB)
+	pg0 := demodIdx(demodPage0)
+	want := []capturedCall{
+		wantWrite(regUSBEPACtl, usbIdx, 0x10, 0x02),
+		wantWrite(regUSBEPACtl, usbIdx, 0x00, 0x00),
+		wantWrite(encodeDemodAddr(regDemodSoftReset), pg0, softResetAsserted),
+		wantWrite(encodeDemodAddr(regDemodSoftReset), pg0, softResetReleased),
+	}
+
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("writes =\n%#v\nwant\n%#v", got, want)
+	}
+}
+
+// TestResetSampleBufferHaltFailureSurfaces covers the first-write
+// error branch.
+func TestResetSampleBufferHaltFailureSurfaces(t *testing.T) {
+	t.Parallel()
+
+	mock := &mockController{outErr: errFakeControlOut}
+	chip := newRTL2832U(mock)
+
+	if err := chip.ResetSampleBuffer(); !errors.Is(err, errFakeControlOut) {
+		t.Errorf("err = %v, want wrapping errFakeControlOut", err)
+	}
+}
+
+// TestResetSampleBufferLaterFailures pins each non-first write of
+// ResetSampleBuffer's stream-arm sequence: run, sync-assert, sync-
+// release. failAfter=N lets the first N writes through, then the
+// (N+1)th fails — covering each subsequent-write error branch.
+func TestResetSampleBufferLaterFailures(t *testing.T) {
+	t.Parallel()
+
+	for stage := 1; stage <= 3; stage++ {
+		t.Run(fmt.Sprintf("after_%d", stage), func(t *testing.T) {
+			t.Parallel()
+
+			mock := &countingController{
+				mockController: &mockController{inDefault: flushReadOK},
+				failAfter:      stage,
+			}
+			chip := newRTL2832U(mock)
+
+			if err := chip.ResetSampleBuffer(); !errors.Is(err, errFakeControlOut) {
+				t.Errorf("stage %d: err = %v, want wrapping errFakeControlOut", stage, err)
+			}
+		})
 	}
 }

@@ -139,3 +139,37 @@ func TestSetMuxWrapsControllerError(t *testing.T) {
 		t.Errorf("err = %v, want wrapping errFakeControlOut", err)
 	}
 }
+
+// TestSetMuxFailsAtEachStage walks through setMux's six masked
+// writes one at a time, injecting an I2C failure after N
+// successes. Each value of N exercises the error wrap of a
+// different write — covering branches that the single
+// "everything fails" test does not.
+func TestSetMuxFailsAtEachStage(t *testing.T) {
+	t.Parallel()
+
+	const setMuxWrites = 6
+
+	for stage := range setMuxWrites {
+		t.Run("after_"+string(rune('0'+stage)), func(t *testing.T) {
+			t.Parallel()
+
+			tuner, bus := newR860ForSetFreq(t)
+
+			if err := bus.enableI2CRepeater(); err != nil {
+				t.Fatalf("enableI2CRepeater: %v", err)
+			}
+
+			bus.failWritesEnabled = true
+			bus.failWritesAfter = stage
+			bus.writeCount = 0 // reset; the enableI2CRepeater above
+			// did not flow through this fake's i2cWrite, so the
+			// counter is already zero, but pinning to zero makes
+			// the test independent of any helper that bumps it.
+
+			if err := tuner.setMux(1_090_000_000); !errors.Is(err, errFakeControlOut) {
+				t.Errorf("stage %d: err = %v, want wrapping errFakeControlOut", stage, err)
+			}
+		})
+	}
+}

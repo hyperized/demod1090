@@ -12,3 +12,7 @@ coverage.*
 .vscode/
 .claude/
 /Plan.MD
+/dist/
+# Vendor datasheets are referenced locally for development but are
+# not redistributable; keep them out of the repository.
+*.pdf

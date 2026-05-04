@@ -244,25 +244,48 @@ func TestProcessSampleTimeAdvances(t *testing.T) {
 	}
 }
 
-func TestProcessTruncatedChunkSkipsFrame(t *testing.T) {
+func TestProcessTruncatedBeforeDFSkipsFrame(t *testing.T) {
 	t.Parallel()
 
-	// Synthesize a long frame, then truncate the IQ stream so the
-	// frame's data bits don't fit; the detector must skip rather
-	// than emit a corrupt Frame.
+	// Synthesize a long frame, then truncate the IQ stream so even
+	// the first 8 bits of the data can't be decoded. tryDecodeFrame
+	// must skip on the FIRST bounds check.
 	body := []byte{0b1000_1000, 0x40, 0x62, 0x1D, 0x58, 0xC3, 0x82, 0xD6, 0x90, 0xC8, 0xAC}
 	msg := AppendCRC24(body)
 
 	mag := synthFrame(msg, 50, 50)
 	iq := synthIQ(mag)
 
-	// Cut to just past the preamble — DF is decodable but the
-	// rest of the frame isn't.
+	// Cut to just past the preamble — only ~12 data samples,
+	// short of the 18 needed for one byte.
 	cutoff := 2 * (50 + preambleWindow + 12)
 	truncated := iq[:cutoff]
 
 	if frames := New().Process(truncated); len(frames) != 0 {
-		t.Errorf("frames = %d, want 0 (truncated frame must be skipped)", len(frames))
+		t.Errorf("frames = %d, want 0 (truncated before DF must be skipped)", len(frames))
+	}
+}
+
+func TestProcessTruncatedAfterDFSkipsLongFrame(t *testing.T) {
+	t.Parallel()
+
+	// Truncate AFTER the first byte is decodable (DF=17, long
+	// frame) but before the remaining 104 bits arrive. Triggers
+	// tryDecodeFrame's SECOND bounds check — distinct from the
+	// "truncated before DF" path above.
+	body := []byte{0b1000_1000, 0x40, 0x62, 0x1D, 0x58, 0xC3, 0x82, 0xD6, 0x90, 0xC8, 0xAC}
+	msg := AppendCRC24(body)
+
+	mag := synthFrame(msg, 50, 50)
+	iq := synthIQ(mag)
+
+	// Keep enough samples for the first byte (~18 data samples)
+	// but not for a full long frame (~268 data samples).
+	cutoff := 2 * (50 + preambleWindow + 30)
+	truncated := iq[:cutoff]
+
+	if frames := New().Process(truncated); len(frames) != 0 {
+		t.Errorf("frames = %d, want 0 (long frame body too short must be skipped)", len(frames))
 	}
 }
 

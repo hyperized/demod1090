@@ -41,3 +41,31 @@ func TestOpenWithoutHardware(t *testing.T) {
 		t.Errorf("err = %v, want %v", err, want)
 	}
 }
+
+// TestOpenAppliesOptionsBeforeFailing verifies the Option callbacks
+// run before openBackend fails on a no-hardware host. The test
+// covers the option-loop body in Open; the actual cfg values are
+// internal so we only assert the typed error from the failing
+// backend, which is enough to prove the loop ran without
+// panicking.
+func TestOpenAppliesOptionsBeforeFailing(t *testing.T) {
+	t.Parallel()
+
+	rcv, err := sdr.Open(
+		sdr.WithCenterFreq(1_090_000_000),
+		sdr.WithSampleRate(2_400_000),
+		sdr.WithGain(sdr.GainAGC),
+		sdr.WithDevice(0),
+	)
+	if err == nil {
+		if rcv != nil {
+			_ = rcv.Close()
+		}
+
+		t.Skip("RTL-SDR appears connected; skipping option-application test")
+	}
+
+	if rcv != nil {
+		t.Error("non-nil Receiver returned alongside error")
+	}
+}

@@ -110,12 +110,6 @@ var (
 	usbdevfsReapURBNDelay = ioctlRequest(ioctlDirWrite, usbdevfsNRReapURBNDelay, unsafe.Sizeof(uintptr(0)))
 )
 
-// errBulkShortTransfer is the static sentinel for a URB whose
-// kernel status is success but whose actualLength is zero. Real
-// hardware shouldn't produce this, but defensive handling is
-// cheap insurance against subtle reaper bugs.
-var errBulkShortTransfer = errors.New("usbfs: bulk URB completed with zero bytes")
-
 // submitURB hands the URB to the kernel for processing. The URB
 // pointer must outlive the kernel queueing — typically callers keep
 // the URB struct in a fixed slice for the lifetime of the stream.
@@ -142,24 +136,33 @@ func (b *linuxBackend) submitURB(urb *usbdevfsURB) error {
 // passed to submitURB). The kernel writes status and actualLength
 // into the URB; callers inspect those before deciding whether to
 // resubmit.
+//
+// A signal delivered to the process while we sleep in this ioctl
+// surfaces as EINTR; the standard Linux convention is to retry the
+// syscall — EINTR is not a stream-level error, just a wake-up.
+// The Go runtime delivers SIGURG to goroutines for asynchronous
+// preemption, which would otherwise translate every preemption
+// into a fake "stream failed" event.
 func (b *linuxBackend) reapURB() (*usbdevfsURB, error) {
 	var completed *usbdevfsURB
 
-	_, _, errno := unix.Syscall(
-		unix.SYS_IOCTL,
-		b.dev.Fd(),
-		uintptr(usbdevfsReapURB),
-		uintptr(unsafe.Pointer(&completed)), //nolint:gosec // kernel writes completed-URB address into our pointer.
-	)
-	if errno != 0 {
+	for {
+		_, _, errno := unix.Syscall(
+			unix.SYS_IOCTL,
+			b.dev.Fd(),
+			uintptr(usbdevfsReapURB),
+			uintptr(unsafe.Pointer(&completed)), //nolint:gosec // kernel writes completed-URB address into our pointer.
+		)
+		if errno == 0 {
+			return completed, nil
+		}
+
+		if errors.Is(errno, syscall.EINTR) {
+			continue
+		}
+
 		return nil, fmt.Errorf("ioctl USBDEVFS_REAPURB: %w", errno)
 	}
-
-	if completed != nil && completed.status == 0 && completed.actualLength == 0 {
-		return completed, errBulkShortTransfer
-	}
-
-	return completed, nil
 }
 
 // drainNextURB attempts to reap a completed URB without blocking.

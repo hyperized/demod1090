@@ -1,7 +1,5 @@
 package sdr
 
-import "slices"
-
 // --- setMux register addresses, bit fields, and band table ---
 //
 // setMux configures the R860's analogue front end (RF input filter,
@@ -94,21 +92,25 @@ var r860FreqRanges = []r860FreqRange{
 }
 
 // bandRangeForFreq returns the freq_ranges row that applies to
-// rfHz. Iterates from the highest row downward so the first match
-// is the most specific; the first row's minMHz is zero so the
-// fallback never escapes the table.
+// rfHz. Walks the table forward and remembers the highest row
+// whose minMHz still fits; row 0's minMHz is zero so idx is always
+// assigned at least once and there is no unreachable fallback.
 func bandRangeForFreq(rfHz uint32) r860FreqRange {
 	const hzPerMHz = 1_000_000
 
 	rfMHz := rfHz / hzPerMHz
 
-	for _, band := range slices.Backward(r860FreqRanges) {
-		if rfMHz >= band.minMHz {
-			return band
+	idx := 0
+
+	for i, band := range r860FreqRanges {
+		if band.minMHz > rfMHz {
+			break
 		}
+
+		idx = i
 	}
 
-	return r860FreqRanges[0]
+	return r860FreqRanges[idx]
 }
 
 // setMux programs the R860's analogue front end for the band that

@@ -17,19 +17,24 @@ import "fmt"
 // two transactions: write 1 byte (the pointer N), then read M bytes.
 // That is why i2cReadRegister below issues two control transfers.
 //
-// Addressing gotcha: datasheets often quote the 8-bit form that
-// includes the R/W bit — e.g. R820T's "0x34". Linux usbfs (and the
-// chip's I2C engine) take the 7-bit form, so 0x34 >> 1 = 0x1a is
-// what we put in wValue. Off-by-one-bit gives ENXIO.
+// Addressing gotcha: I2C datasheets often quote two forms of the
+// same address — the 7-bit slave address (e.g. R820T's 0x1a) and
+// the 8-bit form that pads it with a R/W bit (0x34). The chip's
+// I2C engine wants the 8-bit form in wValue: it ignores the LSB
+// because direction comes from the USB control-transfer direction
+// flag, but it requires the slave bits to start at bit 1, not bit
+// 0. Putting 0x1a in wValue addresses 0x0d on the bus and the
+// endpoint stalls (EPIPE).
 //
 // How demod1090 uses I2C
 // ----------------------
-// The RTL2832U is the I2C master; the tuner (R820T/R860, addressed
-// at 0x1a) is its only slave. The host doesn't drive the bus
-// directly — it asks the chip to relay transactions via USB control
-// transfers addressed to chipBlockI2C. wValue carries the 7-bit
-// slave address; wIndex carries the chip's block-and-direction
-// encoding; the payload is the I2C byte sequence.
+// The RTL2832U is the I2C master; the tuner (R820T/R860, slave
+// address 0x1a → wValue 0x34) is its only slave. The host doesn't
+// drive the bus directly — it asks the chip to relay transactions
+// via USB control transfers addressed to chipBlockI2C. wValue
+// carries the 8-bit shifted slave address; wIndex carries the
+// chip's block-and-direction encoding; the payload is the I2C byte
+// sequence.
 //
 // Repeater bridge
 // ---------------

@@ -24,10 +24,12 @@ import (
 // --- Demod page numbers ---
 //
 // The RTL2832U exposes its demodulator state across pages addressed
-// via the low byte of wIndex. The init flow only touches pages 0 and 1.
+// via the low byte of wIndex. Init touches pages 0 and 1; the AGC
+// readback registers (datasheet §8.1.5) live on page 3.
 const (
 	demodPage0 uint8 = 0
 	demodPage1 uint8 = 1
+	demodPage3 uint8 = 3
 )
 
 // --- SYS-block register addresses (chipBlockSYS) ---
@@ -63,11 +65,17 @@ const (
 // --- USB endpoint phase values ---
 //
 // SYSCTL turns on the USB block, EPA_MAXPKT sets the max packet
-// size, EPA_CTL resets the EP-A FIFO.
+// size, EPA_CTL is the EP-A FIFO control register. usbEPACtlReset
+// (0x1002) halts the FIFO and clears any partial transfer; the
+// follow-up usbEPACtlRun (0x0000) resumes streaming. librtlsdr's
+// rtlsdr_reset_buffer pulses the pair before every stream start;
+// the chip leaves EPA_CTL in the "halt" state after init so the
+// run write is required or bulk reads get EPIPE.
 const (
 	usbSysCtlOn        uint8  = 0x09
 	usbEPAMaxPktConfig uint16 = 0x0002
 	usbEPACtlReset     uint16 = 0x1002
+	usbEPACtlRun       uint16 = 0x0000
 )
 
 // --- Power-on demod phase values (SYS block) ---
@@ -131,8 +139,25 @@ const (
 // (rather than reusing clearedByte) so the call sites name what
 // they're disabling, not just "write a zero here".
 const (
-	dagcDisabled    uint8 = 0x00
-	rfifAGCDisabled uint8 = 0x00
+	dagcDisabled uint8 = 0x00
+
+	// rfifAGCEnabled writes the demod-page-1-register-0x04 byte
+	// for the AGC subsystem per RTL2832U datasheet §8.1:
+	//
+	//   bit [7]   en_if_agc        = 1 (enable IF AGC loop)
+	//   bit [6]   en_rf_agc        = 1 (enable RF AGC loop)
+	//   bit [5]   aagc_hold        = 0 (loop runs, doesn't freeze)
+	//   bits[4:1] loop_gain2[3:0]  = 0100 (loop_gain2 = 4)
+	//   bit [0]   reserved          = 0
+	//
+	// The datasheet recommends loop_gain2 = 20 for stable lock but
+	// only the low 4 bits live in this byte; the 5th bit
+	// (loop_gain2[4]) is at page 1 register 0x05 bit 7 and has
+	// other neighbouring bits we'd rather not clobber without a
+	// read-modify-write. loop_gain2 = 4 is faster-locking and less
+	// stable than the datasheet's recommendation, but converges in
+	// the few-hundred-millisecond window SignalStats samples in.
+	rfifAGCEnabled uint8 = 0xc8
 )
 
 // --- PID filter phase values ---
@@ -292,7 +317,7 @@ func (r *rtl2832u) Init() error {
 		{"configure SDR mode", r.configureSDRMode},
 		{"init FSM state", r.initFSMState},
 		{"disable demod AGC", r.disableDemodAGC},
-		{"disable RF/IF AGC", r.disableRFIFAGC},
+		{"enable RF/IF AGC", r.enableRFIFAGC},
 		{"disable PID filter", r.disablePIDFilter},
 		{"configure ADC datapath", r.configureADCDatapath},
 		{"enable Zero-IF mode", r.enableZeroIF},
@@ -310,8 +335,9 @@ func (r *rtl2832u) Init() error {
 
 // initUSB programs the USB endpoint controller for bulk transfers:
 // SYSCTL turns on the USB block, EPA_MAXPKT sets the max packet size,
-// EPA_CTL resets the EP-A FIFO. These three writes leave the chip
-// ready to stream IQ samples once SetSampleRate has run.
+// EPA_CTL halts the EP-A FIFO. After this point the chip is ready
+// for SetSampleRate / SetCenterFreq, but bulk reads will EPIPE
+// until ResetSampleBuffer runs to flip EPA_CTL back to "run".
 func (r *rtl2832u) initUSB() error {
 	if err := r.writeByte(chipBlockUSB, regUSBSysCtl, usbSysCtlOn); err != nil {
 		return err
@@ -322,6 +348,45 @@ func (r *rtl2832u) initUSB() error {
 	}
 
 	return r.writeWord(chipBlockUSB, regUSBEPACtl, usbEPACtlReset)
+}
+
+// ResetSampleBuffer prepares the chip to stream samples after Open
+// or any time bulk reads need to be re-armed. It performs two
+// distinct pulses, both of which librtlsdr issues at the start of
+// rtlsdr_read_async:
+//
+//   - EPA_CTL halt (0x1002) → run (0x0000): flushes the EP-A FIFO
+//     between the demod and the USB block. Without this the bulk
+//     endpoint is stalled and the kernel returns EPIPE on the
+//     first REAPURB.
+//   - Demod soft-reset on page 0, register 0x01: 0x14 (asserted) →
+//     0x10 (released). This is librtlsdr's "trigger sync mode (also
+//     flushes the FIFO)" pulse — the demod's sample FIFO needs a
+//     resync after PLL re-locks or any sample-rate / centre-freq
+//     change, otherwise no URBs ever complete.
+//
+// The page-0 soft-reset target shares its bit layout with the
+// page-1 soft-reset that resetDemod uses during chip init; the
+// chip exposes the same control bits on both pages so different
+// sub-blocks can be reset without a second page switch.
+func (r *rtl2832u) ResetSampleBuffer() error {
+	if err := r.writeWord(chipBlockUSB, regUSBEPACtl, usbEPACtlReset); err != nil {
+		return fmt.Errorf("rtl2832u: reset sample buffer (halt): %w", err)
+	}
+
+	if err := r.writeWord(chipBlockUSB, regUSBEPACtl, usbEPACtlRun); err != nil {
+		return fmt.Errorf("rtl2832u: reset sample buffer (run): %w", err)
+	}
+
+	if err := r.demodWriteByte(demodPage0, regDemodSoftReset, softResetAsserted); err != nil {
+		return fmt.Errorf("rtl2832u: trigger sync mode (assert): %w", err)
+	}
+
+	if err := r.demodWriteByte(demodPage0, regDemodSoftReset, softResetReleased); err != nil {
+		return fmt.Errorf("rtl2832u: trigger sync mode (release): %w", err)
+	}
+
+	return nil
 }
 
 // powerOnDemod toggles the system-side demodulator power rails. Both
@@ -372,17 +437,33 @@ func (r *rtl2832u) clearDDCAndIF() error {
 	return nil
 }
 
-// writeDefaultFIR packs and writes the default 16-tap FIR. The FIR
-// determines the chip's anti-alias filter at the downsample stage;
-// the default keeps ~1 MHz signal bandwidth usable, which is enough
-// for ADS-B Mode S at 2.4 MS/s.
-func (r *rtl2832u) writeDefaultFIR() error {
-	packed, err := packFIRCoefficients(defaultFIRCoefficients)
+// defaultFIRPacked is the pre-packed wire form of
+// defaultFIRCoefficients. Computed once at package init so the hot
+// path in writeDefaultFIR is a pure register loop without an
+// unreachable error branch.
+//
+//nolint:gochecknoglobals // immutable register-table cache.
+var defaultFIRPacked = mustPackFIRCoefficients(defaultFIRCoefficients)
+
+// mustPackFIRCoefficients wraps packFIRCoefficients for the
+// package-init path: a packing failure here means defaultFIRCoefficients
+// was edited into an invalid range, which is a programming error to
+// fail fast on, not a runtime condition.
+func mustPackFIRCoefficients(taps [firTapCount]int16) [firTotalByteCount]byte {
+	packed, err := packFIRCoefficients(taps)
 	if err != nil {
-		return fmt.Errorf("rtl2832u: pack default FIR: %w", err)
+		panic(err)
 	}
 
-	for i, val := range packed {
+	return packed
+}
+
+// writeDefaultFIR programs the default 16-tap FIR into the chip.
+// The FIR determines the chip's anti-alias filter at the downsample
+// stage; the default keeps ~1 MHz signal bandwidth usable, which is
+// enough for ADS-B Mode S at 2.4 MS/s.
+func (r *rtl2832u) writeDefaultFIR() error {
+	for i, val := range defaultFIRPacked {
 		addr := firBaseAddr + uint16(i)
 		if err := r.demodWriteByte(demodPage1, addr, val); err != nil {
 			return err
@@ -420,11 +501,20 @@ func (r *rtl2832u) disableDemodAGC() error {
 	return r.demodWriteByte(demodPage1, regDemodAGCEnable, dagcDisabled)
 }
 
-// disableRFIFAGC clears the RF and IF AGC loop control. Same
-// reasoning as disableDemodAGC: tuner-side AGC owns gain control
-// after init.
-func (r *rtl2832u) disableRFIFAGC() error {
-	return r.demodWriteByte(demodPage1, regDemodAGCLoop, rfifAGCDisabled)
+// enableRFIFAGC turns on the demod's RF and IF AGC loops. The IF
+// loop drives the IF_AGC pin to the R860's VGA so the chip's
+// closed-loop gain control reaches the tuner; the RF loop is a
+// no-op for tuner gain on R820T-family dongles (the R860 owns its
+// own LNA/Mixer AGC) but its readback register if_agc_val /
+// rf_agc_val is what SignalStats consumes for diagnostics and the
+// auto-tune metric.
+//
+// Both bits default to enabled per RTL2832U datasheet §8.1
+// register table; an earlier iteration disabled them both,
+// matching librtlsdr's choice but starving SignalStats. We keep
+// them on.
+func (r *rtl2832u) enableRFIFAGC() error {
+	return r.demodWriteByte(demodPage1, regDemodAGCLoop, rfifAGCEnabled)
 }
 
 // disablePIDFilter sets PID filter off (enable_PID = 0). PID

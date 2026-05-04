@@ -185,6 +185,100 @@ func TestSetFreqWrapsControllerError(t *testing.T) {
 	}
 }
 
+// TestSetFreqVCOFineTuneReadFailure hits the readVCOFineTune
+// error path: setMux + autotune-slow + VCO-current succeed; then
+// the 5-byte fineTune probe fails on the read side.
+func TestSetFreqVCOFineTuneReadFailure(t *testing.T) {
+	t.Parallel()
+
+	tuner, bus := newR860ForSetFreq(t)
+	bus.readErr = errFakeControlIn
+
+	if err := tuner.SetFreq(1_090_000_000); !errors.Is(err, errFakeControlIn) {
+		t.Errorf("err = %v, want wrapping errFakeControlIn", err)
+	}
+}
+
+// TestSetFreqRejectsRangeAfterReadingFineTune covers the
+// out-of-range path AFTER vcoFineTune is read — distinct from
+// the earlier rejection that errors before any I/O. With a
+// successful probe and a too-high RF, computePLLSettings returns
+// errR860FreqOutOfRange and SetFreq surfaces it.
+func TestSetFreqRejectsRangeAfterReadingFineTune(t *testing.T) {
+	t.Parallel()
+
+	tuner, bus := newR860ForSetFreq(t)
+	bus.readResponses = append(bus.readResponses, readVCOFineTuneOK())
+
+	if err := tuner.SetFreq(3_000_000_000); !errors.Is(err, errR860FreqOutOfRange) {
+		t.Errorf("err = %v, want wrapping errR860FreqOutOfRange", err)
+	}
+}
+
+// TestSetFreqInnerFailsAtEachStage exercises every error wrap in
+// setFreqInner one at a time. Each stage value picks a different
+// write to fail at:
+//
+//	0: autotune slow         (regR860Autotune)
+//	1: VCO current           (regR860VCOCurrent)
+//	2: read-pointer write    (the 0x00 byte before the 5-byte read)
+//	3: divNum                (regR860DivNum)
+//	4: ni|si                 (regR860NiSi)
+//	5: pwSDM                 (regR860VCOCurrent again)
+//	6: SDM high              (regR860SDMHigh)
+//	7: SDM low               (regR860SDMLow)
+//	8: autotune fast         (regR860Autotune)
+//
+// Calls setFreqInner directly so the setMux path doesn't consume
+// the early stages.
+func TestSetFreqInnerFailsAtEachStage(t *testing.T) {
+	t.Parallel()
+
+	const setFreqInnerWrites = 9
+
+	for stage := range setFreqInnerWrites {
+		t.Run("after_"+string(rune('0'+stage)), func(t *testing.T) {
+			t.Parallel()
+
+			tuner, bus := newR860ForSetFreq(t)
+
+			if err := bus.enableI2CRepeater(); err != nil {
+				t.Fatalf("enableI2CRepeater: %v", err)
+			}
+
+			bus.readResponses = append(bus.readResponses, readVCOFineTuneOK())
+			bus.failWritesEnabled = true
+			bus.failWritesAfter = stage
+			bus.writeCount = 0
+
+			if err := tuner.setFreqInner(1_090_000_000); !errors.Is(err, errFakeControlOut) {
+				t.Errorf("stage %d: err = %v, want wrapping errFakeControlOut", stage, err)
+			}
+		})
+	}
+}
+
+// TestSetFreqInnerNintOutOfRange covers the
+// computePLLSettings-error branch INSIDE setFreqInner: the
+// preamble succeeds but the PLL math returns out-of-range. We
+// trigger this with a too-high RF that still gets past setMux
+// (which doesn't validate frequency).
+func TestSetFreqInnerNintOutOfRange(t *testing.T) {
+	t.Parallel()
+
+	tuner, bus := newR860ForSetFreq(t)
+
+	if err := bus.enableI2CRepeater(); err != nil {
+		t.Fatalf("enableI2CRepeater: %v", err)
+	}
+
+	bus.readResponses = append(bus.readResponses, readVCOFineTuneOK())
+
+	if err := tuner.setFreqInner(3_000_000_000); !errors.Is(err, errR860FreqOutOfRange) {
+		t.Errorf("err = %v, want wrapping errR860FreqOutOfRange", err)
+	}
+}
+
 func TestSetFreqShadowReflectsWrites(t *testing.T) {
 	t.Parallel()
 

@@ -19,6 +19,48 @@ type Tuner interface {
 	// and step depend on the implementation; most R820T-family
 	// tuners cover roughly 24 MHz to 1.766 GHz.
 	SetFreq(hz uint32) error
+
+	// SetLNAGain, SetMixerGain, and SetVGAGain configure the tuner's
+	// three independent gain stages. A GainStage with Auto=true hands
+	// the stage to the chip's AGC; otherwise the stage is pinned to
+	// the supplied 4-bit Step. Stages that don't apply to a given
+	// silicon (e.g. tuners without a separate post-mixer amp) may be
+	// implemented as no-ops or return ErrUnsupported.
+	SetLNAGain(stage GainStage) error
+	SetMixerGain(stage GainStage) error
+	SetVGAGain(stage GainStage) error
+}
+
+// GainStage describes how one tuner gain stage operates.
+//
+// Auto=true delegates the stage to the chip's automatic gain
+// control loop (driven by the on-die power detectors for LNA/Mixer,
+// or by the demod's IF_AGC voltage for the VGA on R820T-family
+// tuners). When Auto is false, Step pins the stage to the
+// corresponding 4-bit gain code; valid values are 0..15.
+type GainStage struct {
+	Auto bool
+	Step uint8
+}
+
+// AutoGain is the GainStage value that hands a stage back to the
+// tuner's AGC. Equivalent to GainStage{Auto: true} but reads
+// better at call sites.
+//
+//nolint:gochecknoglobals // immutable sentinel value.
+var AutoGain = GainStage{Auto: true}
+
+// ManualGainStep returns a GainStage pinning the stage to the given
+// 4-bit code. Values outside [0, 15] clamp to the boundaries — a
+// caller-supplied 99 is more useful as max-gain than as an error.
+func ManualGainStep(step uint8) GainStage {
+	const maxStep uint8 = 15
+
+	if step > maxStep {
+		step = maxStep
+	}
+
+	return GainStage{Step: step}
 }
 
 // i2cTransport is the minimum chip-side surface a Tuner needs. The
