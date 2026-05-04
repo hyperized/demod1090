@@ -226,11 +226,13 @@ func configureChipAndTuner(cfg config, usb usbDevice, back *linuxBackend) error 
 		return fmt.Errorf("sdr: %w (try unplug+replug, or `usbreset %s`)", err, usb.devNode)
 	}
 
-	if _, err := chip.SetSampleRate(cfg.sampleRateHz); err != nil {
+	xtalHz := effectiveXtalHz(referenceClockHz, cfg.freqCorrectionPPM)
+
+	if _, err := chip.SetSampleRate(cfg.sampleRateHz, xtalHz); err != nil {
 		return fmt.Errorf("sdr: configure sample rate: %w", err)
 	}
 
-	tuner, err := NewR860(chip, referenceClockHz)
+	tuner, err := NewR860(chip, xtalHz)
 	if err != nil {
 		return fmt.Errorf("sdr: attach tuner: %w", err)
 	}

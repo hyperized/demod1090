@@ -67,6 +67,8 @@ type config struct {
 	ifHPF      int
 	filterExt  int
 	biasTee    int
+
+	freqCorrectionPPM int
 }
 
 // ifFilterUnset is the sentinel for IF-filter CLI flags meaning
@@ -122,6 +124,10 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 		"power the dongle's bias-tee output on GPIO0: 0=off, 1=on; -1=leave the chip at its boot default. "+
 			"Most V3-class RTL-SDR dongles wire bias-tee to GPIO0; "+
 			"clones with non-standard wiring need a custom build.")
+	flagSet.IntVar(&cfg.freqCorrectionPPM, "ppm", 0,
+		"TCXO frequency correction in parts per million; positive = crystal runs fast. "+
+			"Trims both sample rate and centre frequency via the chip's effective xtal. "+
+			"Clamped to ±1000 ppm.")
 	flagSet.StringVar(&cfg.captureIQPath, "capture-iq", "",
 		"during live streaming, also write the raw interleaved uint8 IQ stream to this file "+
 			"(rtl_sdr / dump1090 --ifile compatible). Useful for capturing a peak-traffic "+
@@ -201,6 +207,20 @@ func gainOptions(cfg config) []sdr.Option {
 	}
 
 	return opts
+}
+
+// baseOptions assembles the always-present sdr.Options every code
+// path needs (centre frequency, sample rate, device index, and
+// frequency correction). Pulled out so probeSignalStats and
+// runStream stay in sync without copy-paste drift when a new
+// always-on knob lands.
+func baseOptions(cfg config) []sdr.Option {
+	return []sdr.Option{
+		sdr.WithCenterFreq(cfg.centerFreqHz),
+		sdr.WithSampleRate(cfg.sampleRateHz),
+		sdr.WithDevice(cfg.deviceIndex),
+		sdr.WithFrequencyCorrection(cfg.freqCorrectionPPM),
+	}
 }
 
 // filterOptions converts the IF-filter CLI flags to the matching
@@ -341,14 +361,11 @@ func probeSignalStats(ctx context.Context, cfg config, stderr io.Writer) int {
 		probeStatsInterval = 30 * time.Millisecond
 	)
 
+	base := baseOptions(cfg)
 	gain := gainOptions(cfg)
 	filt := filterOptions(cfg)
-	opts := make([]sdr.Option, 0, 3+len(gain)+len(filt))
-	opts = append(opts,
-		sdr.WithCenterFreq(cfg.centerFreqHz),
-		sdr.WithSampleRate(cfg.sampleRateHz),
-		sdr.WithDevice(cfg.deviceIndex),
-	)
+	opts := make([]sdr.Option, 0, len(base)+len(gain)+len(filt))
+	opts = append(opts, base...)
 	opts = append(opts, gain...)
 	opts = append(opts, filt...)
 
@@ -441,14 +458,11 @@ type processFunc func(iq []byte) []demod.Frame
 // backend it returns 1 after sdr.Open's helpful-error wrap surfaces
 // ErrUnsupportedPlatform / ErrNoDevice on stderr.
 func runStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int {
+	base := baseOptions(cfg)
 	gain := gainOptions(cfg)
 	filt := filterOptions(cfg)
-	opts := make([]sdr.Option, 0, 3+len(gain)+len(filt))
-	opts = append(opts,
-		sdr.WithCenterFreq(cfg.centerFreqHz),
-		sdr.WithSampleRate(cfg.sampleRateHz),
-		sdr.WithDevice(cfg.deviceIndex),
-	)
+	opts := make([]sdr.Option, 0, len(base)+len(gain)+len(filt))
+	opts = append(opts, base...)
 	opts = append(opts, gain...)
 	opts = append(opts, filt...)
 

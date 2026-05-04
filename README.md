@@ -34,6 +34,7 @@ End-to-end pipeline working on real hardware: enumerate → init → tune → st
   - Mode S single-bit error correction (`demod.WithErrorCorrection()` / `--error-correction`): a stateless `CorrectSingleBitError` primitive plus pipeline wiring covering DF 11 (zero overlay), DF 17/18 (AA-extraction + ICAO-cache fallback), and DF 0/4/5/16/20/21 (cache-only). The per-Demodulator ICAO cache is FIFO-bounded at 1024 entries and populated only when a clean DF 17/18 frame's residual matches its own AA. Corrected frames carry `Frame.Errors > 0`; the hex output annotates them with ` !errors=N`.
   - Shape-aware permissive preamble detector (`demod.WithPermissivePreamble()` / `--permissive-preamble`): replaces strict's all-pairs `minHigh > maxLow` veto with a per-edge structural test (each pulse sample must outshine its directly adjacent gap samples), keeping the same 4× average-ratio floor. Pair with `--error-correction` to feed the correction path more candidates without flooding output with random-CRC noise.
   - IQ capture / replay (`--capture-iq` / `--replay-iq`): write the raw interleaved uint8 IQ stream to a file while live streaming, or replay a captured file (rtl_sdr / dump1090 `--ifile` compatible) instead of opening a USB device. Lets demod options be A/B-tested deterministically against an identical input.
+  - TCXO ppm correction (`sdr.WithFrequencyCorrection(ppm)` / `--ppm`): trims the chip's effective reference crystal so both `rsamp_ratio` (sample rate) and the R860 PLL (centre frequency) compensate for a drifty TCXO. Clamped to ±1000 ppm to match librtlsdr's `rtlsdr_set_freq_correction` range.
 
 ## Scope
 
@@ -111,6 +112,7 @@ Flags:
 - `--capture-iq <path>` (default unset — also write raw IQ to disk while streaming)
 - `--replay-iq <path>` (default unset — read IQ from a file instead of a USB device; mutually exclusive with `--capture-iq`)
 - `--bias-tee` (default `-1` — leave chip at boot default; `0` off, `1` on)
+- `--ppm` (default `0` — TCXO frequency correction in parts per million; clamped to ±1000)
 - `--version`
 
 Gain flags resolve in this order:

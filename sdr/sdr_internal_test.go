@@ -65,6 +65,52 @@ func TestWithCenterFreq(t *testing.T) {
 	}
 }
 
+func TestWithFrequencyCorrectionDefault(t *testing.T) {
+	t.Parallel()
+
+	if cfg := defaultConfig(); cfg.freqCorrectionPPM != 0 {
+		t.Errorf("default freqCorrectionPPM = %d, want 0", cfg.freqCorrectionPPM)
+	}
+}
+
+func TestWithFrequencyCorrectionStoresValue(t *testing.T) {
+	t.Parallel()
+
+	cfg := defaultConfig()
+	WithFrequencyCorrection(-37)(&cfg)
+
+	if cfg.freqCorrectionPPM != -37 {
+		t.Errorf("freqCorrectionPPM = %d, want -37", cfg.freqCorrectionPPM)
+	}
+}
+
+func TestWithFrequencyCorrectionClampsHighAndLow(t *testing.T) {
+	t.Parallel()
+
+	for _, testCase := range []struct {
+		name string
+		in   int
+		want int32
+	}{
+		{name: "above_max_clamps_to_max", in: 5_000, want: FrequencyCorrectionPPMMax},
+		{name: "below_min_clamps_to_min", in: -5_000, want: -FrequencyCorrectionPPMMax},
+		{name: "exact_max_passes_through", in: FrequencyCorrectionPPMMax, want: FrequencyCorrectionPPMMax},
+		{name: "exact_min_passes_through", in: -FrequencyCorrectionPPMMax, want: -FrequencyCorrectionPPMMax},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := defaultConfig()
+			WithFrequencyCorrection(testCase.in)(&cfg)
+
+			if cfg.freqCorrectionPPM != testCase.want {
+				t.Errorf("WithFrequencyCorrection(%d) → %d, want %d",
+					testCase.in, cfg.freqCorrectionPPM, testCase.want)
+			}
+		})
+	}
+}
+
 func TestWithSampleRate(t *testing.T) {
 	t.Parallel()
 

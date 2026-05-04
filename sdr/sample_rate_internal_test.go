@@ -13,7 +13,7 @@ func TestComputeRSampRatio2400000(t *testing.T) {
 	// Bottom two bits already zero, so the mask is a no-op.
 	const want uint32 = 0x0300_0000
 
-	got := computeRSampRatio(2_400_000)
+	got := computeRSampRatio(2_400_000, referenceClockHz)
 	if got != want {
 		t.Errorf("computeRSampRatio(2_400_000) = %#x, want %#x", got, want)
 	}
@@ -26,7 +26,7 @@ func TestComputeRSampRatio2048000(t *testing.T) {
 	// 0x0384_0000. Bottom bits already zero, so the mask is a no-op.
 	const want uint32 = 0x0384_0000
 
-	got := computeRSampRatio(2_048_000)
+	got := computeRSampRatio(2_048_000, referenceClockHz)
 	if got != want {
 		t.Errorf("computeRSampRatio(2_048_000) = %#x, want %#x", got, want)
 	}
@@ -35,7 +35,7 @@ func TestComputeRSampRatio2048000(t *testing.T) {
 func TestComputeActualSampleRate2400000Exact(t *testing.T) {
 	t.Parallel()
 
-	got := computeActualSampleRate(0x0300_0000)
+	got := computeActualSampleRate(0x0300_0000, referenceClockHz)
 	if got != 2_400_000 {
 		t.Errorf("computeActualSampleRate(0x03000000) = %d, want 2_400_000", got)
 	}
@@ -46,8 +46,72 @@ func TestComputeActualSampleRateZeroIsSafe(t *testing.T) {
 
 	// Defensive: a zero rsampRatio would cause a divide-by-zero in the
 	// real-rate computation. The function returns 0 instead of panicking.
-	if got := computeActualSampleRate(0); got != 0 {
+	if got := computeActualSampleRate(0, referenceClockHz); got != 0 {
 		t.Errorf("computeActualSampleRate(0) = %d, want 0", got)
+	}
+}
+
+func TestEffectiveXtalHzZeroIsIdentity(t *testing.T) {
+	t.Parallel()
+
+	if got := effectiveXtalHz(referenceClockHz, 0); got != referenceClockHz {
+		t.Errorf("effectiveXtalHz(%d, 0) = %d, want %d (identity)",
+			referenceClockHz, got, referenceClockHz)
+	}
+}
+
+func TestEffectiveXtalHzPositivePPMShiftsUp(t *testing.T) {
+	t.Parallel()
+
+	// +100 ppm of 28.8 MHz = 2880 Hz. Crystal "runs fast" so the
+	// effective xtal is higher than nominal.
+	const want uint32 = 28_802_880
+
+	if got := effectiveXtalHz(referenceClockHz, 100); got != want {
+		t.Errorf("effectiveXtalHz(%d, +100) = %d, want %d",
+			referenceClockHz, got, want)
+	}
+}
+
+func TestEffectiveXtalHzNegativePPMShiftsDown(t *testing.T) {
+	t.Parallel()
+
+	// -50 ppm of 28.8 MHz = -1440 Hz.
+	const want uint32 = 28_798_560
+
+	if got := effectiveXtalHz(referenceClockHz, -50); got != want {
+		t.Errorf("effectiveXtalHz(%d, -50) = %d, want %d",
+			referenceClockHz, got, want)
+	}
+}
+
+func TestComputeRSampRatioCompensatesPositivePPM(t *testing.T) {
+	t.Parallel()
+
+	// At +100 ppm, the chip's clock is 28_802_880 Hz instead of
+	// 28_800_000. To still produce 2.4 MS/s on the wire we have
+	// to ask for a slightly larger divider — the rsamp_ratio
+	// must come out larger than the nominal 0x0300_0000.
+	const targetRate uint32 = 2_400_000
+
+	xtalCorrected := effectiveXtalHz(referenceClockHz, 100)
+
+	nominal := computeRSampRatio(targetRate, referenceClockHz)
+	corrected := computeRSampRatio(targetRate, xtalCorrected)
+
+	if corrected <= nominal {
+		t.Errorf("corrected rsamp_ratio = %#x, want > nominal %#x (positive ppm should grow the divider)",
+			corrected, nominal)
+	}
+
+	// Sanity-check the effective rate the chip will produce: at
+	// +100 ppm with the corrected divider it should reproduce the
+	// requested 2.4 MS/s on the wire (within rounding) — that's
+	// the whole point of the correction.
+	produced := computeActualSampleRate(corrected, xtalCorrected)
+	if delta := int64(produced) - int64(targetRate); delta > 100 || delta < -100 {
+		t.Errorf("produced rate %d differs from target %d by %d Hz (>100 Hz rounding budget)",
+			produced, targetRate, delta)
 	}
 }
 
@@ -89,7 +153,7 @@ func TestSetSampleRate2400000Writes(t *testing.T) {
 	mock := &mockController{inDefault: flushReadOK}
 	chip := newRTL2832U(mock)
 
-	actual, err := chip.SetSampleRate(2_400_000)
+	actual, err := chip.SetSampleRate(2_400_000, referenceClockHz)
 	if err != nil {
 		t.Fatalf("SetSampleRate: %v", err)
 	}
@@ -121,7 +185,7 @@ func TestSetSampleRate2048000Writes(t *testing.T) {
 	mock := &mockController{inDefault: flushReadOK}
 	chip := newRTL2832U(mock)
 
-	if _, err := chip.SetSampleRate(2_048_000); err != nil {
+	if _, err := chip.SetSampleRate(2_048_000, referenceClockHz); err != nil {
 		t.Fatalf("SetSampleRate: %v", err)
 	}
 
@@ -148,7 +212,7 @@ func TestSetSampleRateRejectsInvalid(t *testing.T) {
 	chip := newRTL2832U(mock)
 
 	// 600 kHz lies in the (300 kHz, 900 kHz] gap.
-	if _, err := chip.SetSampleRate(600_000); !errors.Is(err, ErrSampleRateInGap) {
+	if _, err := chip.SetSampleRate(600_000, referenceClockHz); !errors.Is(err, ErrSampleRateInGap) {
 		t.Errorf("err = %v, want ErrSampleRateInGap", err)
 	}
 
@@ -164,7 +228,7 @@ func TestSetSampleRateWrapsControllerError(t *testing.T) {
 	mock := &mockController{outErr: errFakeControlOut, inDefault: flushReadOK}
 	chip := newRTL2832U(mock)
 
-	if _, err := chip.SetSampleRate(2_400_000); !errors.Is(err, errFakeControlOut) {
+	if _, err := chip.SetSampleRate(2_400_000, referenceClockHz); !errors.Is(err, errFakeControlOut) {
 		t.Errorf("err = %v, want wrapping errFakeControlOut", err)
 	}
 }
@@ -185,7 +249,7 @@ func TestSetSampleRateResetFailureSurfaces(t *testing.T) {
 	}
 	chip := newRTL2832U(mock)
 
-	if _, err := chip.SetSampleRate(2_400_000); !errors.Is(err, errFakeControlOut) {
+	if _, err := chip.SetSampleRate(2_400_000, referenceClockHz); !errors.Is(err, errFakeControlOut) {
 		t.Errorf("err = %v, want wrapping errFakeControlOut", err)
 	}
 }

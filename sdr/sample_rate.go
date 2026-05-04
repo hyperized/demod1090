@@ -63,17 +63,22 @@ var (
 // 22-bit fractional ratio rounds; the returned actualHz reports the
 // precise produced rate so callers can warn or adjust.
 //
+// xtalHz is the *effective* reference clock — the chip's nominal
+// crystal frequency adjusted for any TCXO ppm correction the
+// caller wants applied. Pass referenceClockHz for the uncorrected
+// path, or effectiveXtalHz(referenceClockHz, ppm) when correcting.
+//
 // A soft-reset pulse follows the ratio writes. librtlsdr does the
 // same: without the pulse the chip can keep emitting samples at the
 // previous rate for a few hundred milliseconds, which would corrupt
 // preamble detection at the next stage.
-func (r *rtl2832u) SetSampleRate(rate uint32) (uint32, error) {
+func (r *rtl2832u) SetSampleRate(rate, xtalHz uint32) (uint32, error) {
 	if err := validateSampleRate(rate); err != nil {
 		return 0, err
 	}
 
-	rsampRatio := computeRSampRatio(rate)
-	actualHz := computeActualSampleRate(rsampRatio)
+	rsampRatio := computeRSampRatio(rate, xtalHz)
+	actualHz := computeActualSampleRate(rsampRatio, xtalHz)
 
 	if err := r.writeRSampRatio(rsampRatio); err != nil {
 		return 0, fmt.Errorf("sdr: write rsamp_ratio for %d Hz: %w", rate, err)
@@ -116,13 +121,17 @@ func validateSampleRate(rate uint32) error {
 
 // computeRSampRatio is the chip's fixed-point ratio:
 //
-//	ratio = (refClock * 2^22) / hz, with the bottom two bits cleared.
+//	ratio = (xtalHz * 2^22) / hz, with the bottom two bits cleared.
 //
-// We compute in uint64 because (refClock << 22) overflows uint32
+// We compute in uint64 because (xtalHz << 22) overflows uint32
 // even at the chip's reference frequency (28.8 MHz × 4 Mi ≈ 1.2e11).
 // The result fits in uint32 for any rate in the valid range.
-func computeRSampRatio(rate uint32) uint32 {
-	const numerator = uint64(referenceClockHz) << rsampRatioFractionalBits
+//
+// xtalHz is the effective reference clock — pass referenceClockHz
+// uncorrected, or effectiveXtalHz(referenceClockHz, ppm) when the
+// caller wants TCXO ppm compensation folded into the divider.
+func computeRSampRatio(rate, xtalHz uint32) uint32 {
+	numerator := uint64(xtalHz) << rsampRatioFractionalBits
 
 	return uint32(numerator/uint64(rate)) & rsampRatioMask //nolint:gosec
 }
@@ -130,9 +139,10 @@ func computeRSampRatio(rate uint32) uint32 {
 // computeActualSampleRate undoes the 22-bit fixed-point math to
 // recover the rate the chip will actually emit after the
 // bottom-two-bits mask. The bit-27 expansion mirrors librtlsdr's
-// real_rsamp_ratio computation.
-func computeActualSampleRate(rsampRatio uint32) uint32 {
-	const numerator = uint64(referenceClockHz) << rsampRatioFractionalBits
+// real_rsamp_ratio computation. xtalHz must match the value
+// computeRSampRatio was given when producing the rsampRatio.
+func computeActualSampleRate(rsampRatio, xtalHz uint32) uint32 {
+	numerator := uint64(xtalHz) << rsampRatioFractionalBits
 
 	expanded := uint64(rsampRatio | ((rsampRatio & rsampRatioRealRateBit) << 1))
 
@@ -141,6 +151,33 @@ func computeActualSampleRate(rsampRatio uint32) uint32 {
 	}
 
 	return uint32(numerator / expanded) //nolint:gosec
+}
+
+// effectiveXtalHz returns the effective reference-clock frequency
+// after applying a ppm correction. Positive ppm means the crystal
+// runs *fast* relative to nominal — i.e. an oscilloscope measures
+// (1 + ppm·1e-6) times the ideal frequency — so we model the chip
+// as if its reference were that adjusted value, and the rsamp_ratio
+// and PLL math then naturally compensate.
+//
+// ppm is clamped to [-FrequencyCorrectionPPMMax, +FrequencyCorrectionPPMMax]
+// at the option layer; this helper itself trusts its input. The
+// arithmetic is done in int64 so the multiply doesn't overflow at
+// the boundary (28.8 MHz × 1000 ≈ 2.88e10, fits easily).
+//
+// referenceHz is parameterised even though only referenceClockHz
+// ever flows through today: the EEPROM reader (Plan.MD's "EEPROM
+// reader" Open TODO) will eventually source per-device crystal
+// values, and a unit test can pin a known value without depending
+// on the package-level constant.
+//
+//nolint:unparam // referenceHz parameterised for future EEPROM-driven xtal; intentional.
+func effectiveXtalHz(referenceHz uint32, ppm int32) uint32 {
+	const ppmDivisor int64 = 1_000_000
+
+	delta := int64(referenceHz) * int64(ppm) / ppmDivisor
+
+	return uint32(int64(referenceHz) + delta) //nolint:gosec // bounded by ppm clamp.
 }
 
 // writeRSampRatio splits the 28-bit rsamp_ratio across the two

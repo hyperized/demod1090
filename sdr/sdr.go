@@ -62,6 +62,13 @@ type config struct {
 	// Bias-tee. The zero value is "do not touch the chip's
 	// bias-tee state"; WithBiasTee flips applied=true.
 	biasTee biasTeeSetting
+
+	// freqCorrectionPPM shifts the chip's effective reference
+	// clock by ±ppm parts per million. Zero (the default) means
+	// no correction. Both rsamp_ratio (sample rate) and the R860
+	// PLL math (centre frequency) pick up the correction at
+	// Open time via effectiveXtalHz.
+	freqCorrectionPPM int32
 }
 
 // biasTeeSetting holds an optional bias-tee override. The chip's
@@ -257,6 +264,40 @@ func WithAutoGain() Option {
 // reboots — pin by serial number once the EEPROM reader lands.
 func WithDevice(index int) Option {
 	return func(c *config) { c.deviceIndex = index }
+}
+
+// FrequencyCorrectionPPMMax is the magnitude clamp applied by
+// WithFrequencyCorrection. ±1000 ppm matches librtlsdr's
+// rtlsdr_set_freq_correction range — beyond that the rsamp_ratio
+// math starts to round visibly and the tuner's PLL has to retune
+// further than its lock tolerance comfortably allows.
+const FrequencyCorrectionPPMMax = 1000
+
+// WithFrequencyCorrection trims the chip's *effective* reference
+// crystal by ppm parts per million. Both the demodulator's
+// rsamp_ratio (sample rate) and the R860 tuner's PLL math (centre
+// frequency) pick the correction up via effectiveXtalHz, so a
+// single value compensates a drifty TCXO across the entire chain.
+//
+// Sign convention: positive ppm = crystal runs *fast* (an external
+// reference reads the chip's clock above nominal). Pass the value
+// you would write into librtlsdr's rtlsdr_set_freq_correction.
+//
+// Values outside ±FrequencyCorrectionPPMMax are silently clamped to
+// the boundary; functional options can't return errors and the
+// alternative (panicking) is a poor library citizen. Zero is the
+// default and is a no-op.
+func WithFrequencyCorrection(ppm int) Option {
+	return func(cfg *config) {
+		switch {
+		case ppm > FrequencyCorrectionPPMMax:
+			cfg.freqCorrectionPPM = FrequencyCorrectionPPMMax
+		case ppm < -FrequencyCorrectionPPMMax:
+			cfg.freqCorrectionPPM = -FrequencyCorrectionPPMMax
+		default:
+			cfg.freqCorrectionPPM = int32(ppm)
+		}
+	}
 }
 
 // Receiver represents an open RTL-SDR device. Read is single-producer:
