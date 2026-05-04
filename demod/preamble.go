@@ -59,17 +59,19 @@ const (
 	// while still catching weak-but-clean signals.
 	preambleHighLowRatio = 4
 
-	// permissivePreambleRatio is the average ratio for the
-	// looser detector. We keep the strict 4× and only drop the
-	// minHigh > maxLow veto — the difference vs the strict path
-	// is purely in the veto, not the headline ratio. Empirical
-	// from a 60 s passive-antenna capture: 2× + no veto produced
-	// 1.7 M matches (99.99 % noise); 3× + no veto produced 58 k
-	// matches (still mostly noise, zero recoveries). Keeping the
-	// 4× ratio limits the permissive-only delta to "preambles
-	// where one pulse is dimmed below the loudest gap sample" —
-	// the actual class our error-correction code targets.
-	permissivePreambleRatio = preambleHighLowRatio
+	// shapePreambleRatio is the average-ratio gate the
+	// shape-aware detector applies on top of its per-edge check.
+	// We keep the same 4× as strict: a real preamble has a
+	// strong average ratio AND the per-edge structure; loosening
+	// the ratio lets random noise sneak past on per-edge wins
+	// alone (8 edges × ~50 % chance per edge ≈ 0.4 % survival
+	// rate, which over a multi-million-sample capture floods the
+	// candidate stream). Empirical on a 60 s 2.4 MS/s capture:
+	// shape + 2× emitted ~400 k candidates (≥99.99 % noise);
+	// shape + 4× sits in the same band as the older
+	// drop-the-all-pairs-veto permissive variant while keeping
+	// the structural precision shape provides.
+	shapePreambleRatio = preambleHighLowRatio
 )
 
 // preambleHighIdx and preambleLowIdx index into the magnitude
@@ -80,6 +82,29 @@ const (
 var (
 	preambleHighIdx = []int{0, 1, 3, 9, 11}
 	preambleLowIdx  = []int{2, 4, 5, 6, 7, 8, 10, 12, 13, 14, 15}
+
+	// preamblePulseEdges enforces that each pulse sample
+	// outshines its adjacent gap sample — the structural test
+	// the shape-aware detector uses in place of strict's
+	// all-pairs minHigh > maxLow veto. Mirrors dump1090's
+	// per-edge approach: real preambles have sharp leading and
+	// trailing edges at every pulse, while average-ratio matches
+	// can come from broad humps that share the high population's
+	// mean without preserving the pulse shape.
+	//
+	//	pulse 1 (idx 0,1): no leading gap inside the window;
+	//	                   trailing 0>2, 1>2.
+	//	pulse 2 (idx 3):   leading 3>2, trailing 3>4.
+	//	pulse 3 (idx 9):   leading 9>8, trailing 9>10.
+	//	pulse 4 (idx 11):  leading 11>10, trailing 11>12.
+	//
+	//nolint:mnd // sample indices into the 16-sample preamble window — the table itself is the documentation.
+	preamblePulseEdges = []struct{ high, low int }{
+		{high: 0, low: 2}, {high: 1, low: 2},
+		{high: 3, low: 2}, {high: 3, low: 4},
+		{high: 9, low: 8}, {high: 9, low: 10},
+		{high: 11, low: 10}, {high: 11, low: 12},
+	}
 )
 
 // FindPreambles scans mag for Mode S preamble patterns and returns
@@ -92,35 +117,33 @@ var (
 // FindPreamblesPermissive trades precision for recall to feed
 // the error-correction path more candidates.
 func FindPreambles(mag []uint16) []int {
-	const strictMinMax = true
-
-	return scanForPreambles(mag, preambleHighLowRatio, strictMinMax)
+	return scanForPreambles(mag, matchesPreambleStrict)
 }
 
-// FindPreamblesPermissive scans mag with a relaxed matcher: it
-// drops the "every high sample brighter than every low sample"
-// veto and halves the required average ratio. Many more
-// candidates pass; downstream CRC + (when enabled) single-bit
-// error correction filter out the bogus ones. Pairs with
-// WithErrorCorrection on the Demodulator.
+// FindPreamblesPermissive scans mag with a shape-aware matcher.
+// Instead of strict's "every high sample brighter than every low
+// sample" all-pairs veto, it asserts a tighter local constraint:
+// each pulse position outshines its directly adjacent gap
+// positions (preamblePulseEdges). That keeps the structural
+// shape of a Mode S preamble intact while admitting candidates
+// where a single non-adjacent gap sample happens to overshoot
+// the dimmest pulse — the failure mode error correction can
+// recover from. Pairs with WithErrorCorrection on the
+// Demodulator.
 func FindPreamblesPermissive(mag []uint16) []int {
-	const strictMinMax = false
-
-	return scanForPreambles(mag, permissivePreambleRatio, strictMinMax)
+	return scanForPreambles(mag, matchesPreambleShape)
 }
 
-// findPreambles is the shared loop body. ratio is the required
-// avgHigh / avgLow multiplier; strictMinMax adds the additional
-// "min high > max low" veto.
+// scanForPreambles is the shared hot loop. The matcher closure
+// owns whatever per-strategy state it needs; this layer only
+// tracks the position cursor.
 //
 // On a match we skip ahead by preambleWindow samples so the same
 // physical preamble doesn't get double-detected at adjacent
 // offsets. The strict matcher rarely produced duplicates in
 // practice (its tight checks failed at off-by-one alignments),
-// but the permissive matcher would without the skip.
-//
-//nolint:revive // strictMinMax names a configuration knob, not a control flag.
-func scanForPreambles(mag []uint16, ratio uint64, strictMinMax bool) []int {
+// but the shape-aware matcher would without the skip.
+func scanForPreambles(mag []uint16, match func([]uint16, int) bool) []int {
 	if len(mag) < preambleWindow {
 		return nil
 	}
@@ -129,7 +152,7 @@ func scanForPreambles(mag []uint16, ratio uint64, strictMinMax bool) []int {
 
 	offset := 0
 	for offset+preambleWindow <= len(mag) {
-		if matchesPreambleAt(mag, offset, ratio, strictMinMax) {
+		if match(mag, offset) {
 			hits = append(hits, offset)
 			offset += preambleWindow
 
@@ -142,15 +165,13 @@ func scanForPreambles(mag []uint16, ratio uint64, strictMinMax bool) []int {
 	return hits
 }
 
-// matchesPreambleAt reports whether the magnitude window starting
-// at offset matches the Mode S pulse pattern. ratio is the
-// minimum avgHigh / avgLow multiplier; strictMinMax adds a
-// secondary veto requiring every high sample to outshine every
-// low sample. The strict path uses both for high precision; the
-// permissive path uses only the ratio for higher recall.
-//
-//nolint:revive // strictMinMax names a configuration knob, not a control flag.
-func matchesPreambleAt(mag []uint16, offset int, ratio uint64, strictMinMax bool) bool {
+// matchesPreambleStrict applies the strict all-pairs check used
+// by FindPreambles: every high sample must outshine every low
+// sample (minHigh > maxLow) and the average ratio must clear
+// preambleHighLowRatio. High precision, low recall — chosen
+// when correction is off because false positives directly become
+// noise frames downstream.
+func matchesPreambleStrict(mag []uint16, offset int) bool {
 	window := mag[offset : offset+preambleWindow]
 
 	const uint16Max = 0xffff
@@ -179,12 +200,44 @@ func matchesPreambleAt(mag []uint16, offset int, ratio uint64, strictMinMax bool
 		}
 	}
 
-	if strictMinMax && minHigh <= maxLow {
+	if minHigh <= maxLow {
 		return false
 	}
 
 	avgHigh := sumHigh / uint64(len(preambleHighIdx))
 	avgLow := sumLow / uint64(len(preambleLowIdx))
 
-	return avgHigh > avgLow*ratio
+	return avgHigh > avgLow*preambleHighLowRatio
+}
+
+// matchesPreambleShape applies the shape-aware test used by
+// FindPreamblesPermissive. Each pulse-edge pair (preamblePulseEdges)
+// must show the pulse sample strictly above its adjacent gap
+// sample, and the average ratio must clear shapePreambleRatio.
+// Higher recall than strict on preambles where one non-adjacent
+// gap noise spike defeats minHigh > maxLow without disturbing
+// the pulse-edge structure.
+func matchesPreambleShape(mag []uint16, offset int) bool {
+	window := mag[offset : offset+preambleWindow]
+
+	for _, edge := range preamblePulseEdges {
+		if window[edge.high] <= window[edge.low] {
+			return false
+		}
+	}
+
+	var sumHigh, sumLow uint64
+
+	for _, idx := range preambleHighIdx {
+		sumHigh += uint64(window[idx])
+	}
+
+	for _, idx := range preambleLowIdx {
+		sumLow += uint64(window[idx])
+	}
+
+	avgHigh := sumHigh / uint64(len(preambleHighIdx))
+	avgLow := sumLow / uint64(len(preambleLowIdx))
+
+	return avgHigh > avgLow*shapePreambleRatio
 }

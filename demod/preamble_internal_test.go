@@ -109,17 +109,16 @@ func TestFindPreamblesNilSafe(t *testing.T) {
 	}
 }
 
-// TestFindPreamblesPermissiveSameRatioAsStrict locks in the
-// design choice: permissive uses the SAME 4× average ratio as
-// strict; the only difference is the minHigh > maxLow veto. A
-// pattern at exactly the strict threshold should be a hit in
-// both. Documented here so a future tweak to permissive's ratio
-// breaks the test loudly rather than silently flooding with
-// false positives.
-func TestFindPreamblesPermissiveSameRatioAsStrict(t *testing.T) {
+// TestFindPreamblesPermissiveAcceptsCleanPreamble locks in the
+// floor of the shape-aware detector: anything strict accepts,
+// permissive must also accept. A regression here means the shape
+// check is rejecting structurally-perfect preambles, which would
+// destroy strict's recall too — the whole point of permissive is
+// to admit *more* candidates than strict, never fewer.
+func TestFindPreamblesPermissiveAcceptsCleanPreamble(t *testing.T) {
 	t.Parallel()
 
-	mag := makePreambleWindow(40_000, 1_000) // 40× — well above 4×
+	mag := makePreambleWindow(40_000, 1_000)
 
 	if hits := FindPreambles(mag); len(hits) != 1 {
 		t.Errorf("strict hits = %v, want 1", hits)
@@ -127,6 +126,39 @@ func TestFindPreamblesPermissiveSameRatioAsStrict(t *testing.T) {
 
 	if hits := FindPreamblesPermissive(mag); len(hits) != 1 {
 		t.Errorf("permissive hits = %v, want 1", hits)
+	}
+}
+
+// TestFindPreamblesPermissiveRejectsAdjacentGapSpike checks that
+// the shape check vetoes a noise spike in a gap sample directly
+// adjacent to a pulse — that geometry is indistinguishable from
+// the pulse edge being smeared, which is exactly the case
+// shape-awareness exists to catch. A simple "drop the all-pairs
+// veto" matcher would have accepted this on average ratio alone.
+func TestFindPreamblesPermissiveRejectsAdjacentGapSpike(t *testing.T) {
+	t.Parallel()
+
+	mag := makePreambleWindow(40_000, 1_000)
+	mag[2] = 50_000 // gap-adjacent-to-pulse-1 sample exceeds the pulse
+
+	if hits := FindPreamblesPermissive(mag); len(hits) != 0 {
+		t.Errorf("permissive hits = %v, want empty (adjacent gap spike must veto shape)", hits)
+	}
+}
+
+// TestFindPreamblesPermissiveRejectsDimmedPulse exercises the
+// other half of the shape contract: each pulse must outshine its
+// own adjacent gaps. Dimming a single pulse (here pulse 2 at
+// idx 3) below its neighbours fails the shape check even though
+// the average ratio is still well above the floor.
+func TestFindPreamblesPermissiveRejectsDimmedPulse(t *testing.T) {
+	t.Parallel()
+
+	mag := makePreambleWindow(40_000, 1_000)
+	mag[3] = 500 // pulse 2 dimmed below its adjacent gaps (idx 2 and 4)
+
+	if hits := FindPreamblesPermissive(mag); len(hits) != 0 {
+		t.Errorf("permissive hits = %v, want empty (dimmed pulse must veto shape)", hits)
 	}
 }
 

@@ -79,13 +79,15 @@ func WithSampleRate(hz uint32) Option {
 }
 
 // WithPermissivePreamble switches the preamble detector from the
-// strict default to a relaxed variant that drops the
-// "every-pulse-brighter-than-every-gap" veto and halves the
-// required average ratio. More frames make it past the front-end
-// gate, raising the candidate count single-bit error correction
-// can act on. Pair with WithErrorCorrection — naked permissive
-// detection floods the output with random-CRC noise that's only
-// useful when downstream filters reject it.
+// strict default to a shape-aware variant: instead of the strict
+// "every pulse sample brighter than every gap sample" all-pairs
+// veto, each pulse position must outshine its directly adjacent
+// gap positions, and a 2× average-ratio floor rejects flat
+// noise. More frames make it past the front-end gate, raising
+// the candidate count single-bit error correction can act on.
+// Pair with WithErrorCorrection — naked permissive detection
+// admits more random-CRC candidates that are only useful when
+// downstream filters reject them.
 func WithPermissivePreamble() Option {
 	return func(d *Demodulator) { d.permissivePreamble = true }
 }

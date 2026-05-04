@@ -30,6 +30,10 @@ End-to-end pipeline working on real hardware: enumerate → init → tune → st
   - `Receiver.AutoTuneGain(ctx, opts)` + `WithAutoGain()` Option + `--auto-gain` CLI flag: closed-loop gain search that pins Mixer + VGA at maximum and walks LNA down until the chip's IF AGC stops demanding aggressive attenuation. Hardware-validated: 13–53× more frames per 30 s than librtlsdr's canonical `--gain 49.6` ladder on both passive and SAW+LNA-inline antenna chains.
   - `--probe-stats` diagnostic mode: open device, sample averaged signal stats over ~500 ms, print to stderr, exit. No streaming — for quickly characterising the RF chain at a given gain config.
   - R860 IF channel-filter API: `WithIFBandwidth(coarse, fine)`, `WithIFHighPass(code)`, `WithFilterExt(enable)` plus `--if-bw-coarse / --if-bw-fine / --if-hpf / --filter-ext` CLI flags. Defaults to the chip's init seed (librtlsdr's `FILT_BW=narrow, FILT_CODE=6`), which is empirically near-optimal for Mode S; the flags are opt-in for users wanting to chase the last few %.
+  - Bias-tee toggle for powering external LNAs/filters from the antenna port: `WithBiasTee(enable)` plus `--bias-tee` CLI flag. Default is to leave the chip at boot state.
+  - Mode S single-bit error correction (`demod.WithErrorCorrection()` / `--error-correction`): a stateless `CorrectSingleBitError` primitive plus pipeline wiring covering DF 11 (zero overlay), DF 17/18 (AA-extraction + ICAO-cache fallback), and DF 0/4/5/16/20/21 (cache-only). The per-Demodulator ICAO cache is FIFO-bounded at 1024 entries and populated only when a clean DF 17/18 frame's residual matches its own AA. Corrected frames carry `Frame.Errors > 0`; the hex output annotates them with ` !errors=N`.
+  - Shape-aware permissive preamble detector (`demod.WithPermissivePreamble()` / `--permissive-preamble`): replaces strict's all-pairs `minHigh > maxLow` veto with a per-edge structural test (each pulse sample must outshine its directly adjacent gap samples), keeping the same 4× average-ratio floor. Pair with `--error-correction` to feed the correction path more candidates without flooding output with random-CRC noise.
+  - IQ capture / replay (`--capture-iq` / `--replay-iq`): write the raw interleaved uint8 IQ stream to a file while live streaming, or replay a captured file (rtl_sdr / dump1090 `--ifile` compatible) instead of opening a USB device. Lets demod options be A/B-tested deterministically against an identical input.
 
 ## Scope
 
@@ -87,6 +91,13 @@ demod1090 --probe-stats
 
 # Override frequency/rate/device:
 demod1090 --center-freq 1090000000 --sample-rate 2400000 --device 0
+
+# Capture peak traffic to a file for later A/B replay (rtl_sdr / dump1090 --ifile compatible).
+demod1090 --auto-gain --capture-iq /tmp/peak.iq
+
+# Replay the captured file with single-bit error correction and the shape-aware
+# permissive preamble detector enabled. No USB device needed.
+demod1090 --replay-iq /tmp/peak.iq --permissive-preamble --error-correction
 ```
 
 Flags:
@@ -95,6 +106,11 @@ Flags:
 - `--sample-rate` (default `2400000` — 2.4 MS/s)
 - `--device` (default `0` — first enumerated dongle)
 - `--beast` (default off — hex output)
+- `--error-correction` (default off — opt in to single-bit Mode S CRC recovery)
+- `--permissive-preamble` (default off — shape-aware detector that admits more candidates; pair with `--error-correction`)
+- `--capture-iq <path>` (default unset — also write raw IQ to disk while streaming)
+- `--replay-iq <path>` (default unset — read IQ from a file instead of a USB device; mutually exclusive with `--capture-iq`)
+- `--bias-tee` (default `-1` — leave chip at boot default; `0` off, `1` on)
 - `--version`
 
 Gain flags resolve in this order:
