@@ -1,2 +1,4 @@
+github.com/hyperized/rtl2832u v0.1.0 h1:xWt54jeBgpRJICs2qSgYQjHwBnJuUzs88Putp9WGhMk=
+github.com/hyperized/rtl2832u v0.1.0/go.mod h1:wvIMZIU2j/GmxjWFlbFaiklLYV/Dg+umi9oiPu+6WMs=
 golang.org/x/sys v0.43.0 h1:Rlag2XtaFTxp19wS8MXlJwTvoh8ArU6ezoyFsMyCTNI=
 golang.org/x/sys v0.43.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=
