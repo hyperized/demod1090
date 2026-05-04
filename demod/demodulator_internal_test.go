@@ -172,6 +172,346 @@ func TestProcessShortFrameRoundTrip(t *testing.T) {
 	}
 }
 
+// TestProcessRecoversSingleBitDF11 round-trips a DF 11 frame
+// where one of the data bits has been flipped before
+// modulation. With WithErrorCorrection() enabled, the demod
+// should silently recover the original bytes and bump
+// frame.Errors to 1.
+func TestProcessRecoversSingleBitDF11(t *testing.T) {
+	t.Parallel()
+
+	clean := AppendCRC24([]byte{0b0101_1000, 0xCA, 0xFE, 0x42})
+
+	// Flip bit 30 (somewhere mid-frame, not in the DF nibble or
+	// CRC's most-significant byte — picked arbitrarily).
+	const errorBit = 30
+
+	corrupted := make([]byte, len(clean))
+	copy(corrupted, clean)
+	corrupted[errorBit/BitsPerByte] ^= bitMaskMSBFirst(errorBit)
+
+	mag := synthFrame(corrupted, 50, 50)
+	iq := synthIQ(mag)
+
+	frames := New(WithErrorCorrection()).Process(iq)
+	if len(frames) != 1 {
+		t.Fatalf("frames = %d, want 1", len(frames))
+	}
+
+	frame := frames[0]
+	if frame.CRC != 0 {
+		t.Errorf("frame.CRC = %#x, want 0 (corrected to clean)", frame.CRC)
+	}
+
+	if frame.Errors != 1 {
+		t.Errorf("frame.Errors = %d, want 1", frame.Errors)
+	}
+
+	if !bytesEqual(frame.Bytes, clean) {
+		t.Errorf("corrected bytes = %x, want %x", frame.Bytes, clean)
+	}
+}
+
+// TestProcessSkipsCorrectionWhenDisabled confirms the default
+// (WithErrorCorrection unset) does not auto-correct: a corrupted
+// frame surfaces with non-zero CRC and Errors=0, preserving
+// callers that want raw frames for diagnostics.
+func TestProcessSkipsCorrectionWhenDisabled(t *testing.T) {
+	t.Parallel()
+
+	clean := AppendCRC24([]byte{0b0101_1000, 0xCA, 0xFE, 0x42})
+
+	const errorBit = 30
+
+	corrupted := make([]byte, len(clean))
+	copy(corrupted, clean)
+	corrupted[errorBit/BitsPerByte] ^= bitMaskMSBFirst(errorBit)
+
+	mag := synthFrame(corrupted, 50, 50)
+	iq := synthIQ(mag)
+
+	frames := New().Process(iq)
+	if len(frames) != 1 {
+		t.Fatalf("frames = %d, want 1", len(frames))
+	}
+
+	frame := frames[0]
+	if frame.CRC == 0 {
+		t.Error("frame.CRC = 0, want non-zero (correction off, residual should surface)")
+	}
+
+	if frame.Errors != 0 {
+		t.Errorf("frame.Errors = %d, want 0 (correction off)", frame.Errors)
+	}
+}
+
+// TestTryCorrectViaCacheRecoversWithSeededCache exercises the
+// cache-driven correction path directly. We build any reasonable
+// frame, observe its actual CRC residual (which becomes our
+// "ICAO" stand-in), seed the cache with that residual, then flip
+// a bit and verify tryCorrectViaCache recovers the original
+// bytes. The test does not construct an algebraically-perfect
+// Mode S frame (which would require inverting the CRC for the
+// given AA) — we test the *correction primitive* by treating
+// any clean residual as a synthetic ICAO.
+func TestTryCorrectViaCacheRecoversWithSeededCache(t *testing.T) {
+	t.Parallel()
+
+	clean := []byte{
+		0x88, 0x40, 0x62, 0x1d, 0x58, 0xc3, 0x82,
+		0xd6, 0x90, 0xc8, 0xac, 0x12, 0x34, 0x56,
+	}
+
+	cleanResidual := CRC24(clean)
+
+	demod := New(WithErrorCorrection())
+	demod.icaos.add(cleanResidual)
+
+	const errorBit = 70
+
+	corrupt := make([]byte, len(clean))
+	copy(corrupt, clean)
+	corrupt[errorBit/BitsPerByte] ^= bitMaskMSBFirst(errorBit)
+
+	corrupted, ok := demod.tryCorrectViaCache(corrupt, CRC24(corrupt))
+	if !ok {
+		t.Fatal("tryCorrectViaCache ok=false, want true (cache contains source residual)")
+	}
+
+	if !bytesEqual(corrupted, clean) {
+		t.Errorf("corrected bytes = %x, want %x", corrupted, clean)
+	}
+}
+
+func TestTryCorrectViaCacheReturnsFalseWithoutSeededCache(t *testing.T) {
+	t.Parallel()
+
+	frame := []byte{
+		0x88, 0x40, 0x62, 0x1d, 0x58, 0xc3, 0x82,
+		0xd6, 0x90, 0xc8, 0xac, 0x12, 0x34, 0x56,
+	}
+
+	demod := New(WithErrorCorrection())
+
+	if _, ok := demod.tryCorrectViaCache(frame, CRC24(frame)); ok {
+		t.Error("ok=true with empty cache; want false")
+	}
+}
+
+func TestTryCorrectViaCacheRejectsUnsupportedFrameLength(t *testing.T) {
+	t.Parallel()
+
+	demod := New(WithErrorCorrection())
+
+	if _, ok := demod.tryCorrectViaCache(make([]byte, 10), 0); ok {
+		t.Error("ok=true on 10-byte frame; want false (not 7 or 14)")
+	}
+}
+
+func TestExtractAAReadsBytes1Through3(t *testing.T) {
+	t.Parallel()
+
+	frame := []byte{
+		0x88, 0x4c, 0xa7, 0xb1, // AA = 0x4ca7b1
+		0x58, 0xc3, 0x82, 0xd6, 0x90, 0xc8, 0xac, 0x12, 0x34, 0x56,
+	}
+
+	if got := extractAA(frame); got != 0x4ca7b1 {
+		t.Errorf("extractAA = %#x, want 0x4ca7b1", got)
+	}
+}
+
+func TestIsExtendedSquitterDF(t *testing.T) {
+	t.Parallel()
+
+	cases := map[uint8]bool{
+		17:  true,
+		18:  true,
+		11:  false,
+		4:   false,
+		5:   false,
+		16:  false,
+		20:  false,
+		21:  false,
+		255: false,
+	}
+
+	for df, want := range cases {
+		if got := isExtendedSquitterDF(df); got != want {
+			t.Errorf("isExtendedSquitterDF(%d) = %t, want %t", df, got, want)
+		}
+	}
+}
+
+func TestIsICAOOverlayDF(t *testing.T) {
+	t.Parallel()
+
+	cases := map[uint8]bool{
+		0:   true,
+		4:   true,
+		5:   true,
+		16:  true,
+		17:  true,
+		18:  true,
+		20:  true,
+		21:  true,
+		11:  false, // DF 11 has zero overlay (not ICAO)
+		1:   false,
+		255: false,
+	}
+
+	for df, want := range cases {
+		if got := isICAOOverlayDF(df); got != want {
+			t.Errorf("isICAOOverlayDF(%d) = %t, want %t", df, got, want)
+		}
+	}
+}
+
+// TestTryCorrectByDFExtendedSquitterFallsBackToCache covers the
+// DF 17/18 path where AA-extraction returns no fix (because the
+// extracted AA is itself part of a corrupted region) and the
+// cache-driven correction takes over.
+func TestTryCorrectByDFExtendedSquitterFallsBackToCache(t *testing.T) {
+	t.Parallel()
+
+	clean := []byte{
+		(17 << 3), 0xff, 0xff, 0xff, // bytes 1..3 = noise (not the real source)
+		0x58, 0xc3, 0x82, 0xd6, 0x90, 0xc8, 0xac, 0x12, 0x34, 0x56,
+	}
+
+	cleanResidual := CRC24(clean)
+
+	demod := New(WithErrorCorrection())
+	demod.icaos.add(cleanResidual)
+
+	const errorBit = 70
+
+	corrupt := make([]byte, len(clean))
+	copy(corrupt, clean)
+	corrupt[errorBit/BitsPerByte] ^= bitMaskMSBFirst(errorBit)
+
+	corrupted, ok := demod.tryCorrectByDF(17, corrupt, CRC24(corrupt))
+	if !ok {
+		t.Fatal("tryCorrectByDF ok=false on DF 17 with cache hit; want true")
+	}
+
+	if !bytesEqual(corrupted, clean) {
+		t.Errorf("corrected bytes = %x, want %x", corrupted, clean)
+	}
+}
+
+// TestTryCorrectByDFShortAirAirUsesCache covers a non-AA-bearing
+// DF (here DF 0, "short air-air ACAS"). Its parity overlay is
+// the addressed aircraft's ICAO with no body-side hint, so the
+// cache lookup is the only available correction handle.
+func TestTryCorrectByDFShortAirAirUsesCache(t *testing.T) {
+	t.Parallel()
+
+	// 7-byte short frame; bytes are arbitrary.
+	clean := []byte{0x00, 0xab, 0xcd, 0xef, 0x12, 0x34, 0x56}
+	cleanResidual := CRC24(clean)
+
+	demod := New(WithErrorCorrection())
+	demod.icaos.add(cleanResidual)
+
+	const errorBit = 35
+
+	corrupt := make([]byte, len(clean))
+	copy(corrupt, clean)
+	corrupt[errorBit/BitsPerByte] ^= bitMaskMSBFirst(errorBit)
+
+	corrupted, ok := demod.tryCorrectByDF(0, corrupt, CRC24(corrupt))
+	if !ok {
+		t.Fatal("tryCorrectByDF ok=false on DF 0 with cache hit; want true")
+	}
+
+	if !bytesEqual(corrupted, clean) {
+		t.Errorf("corrected bytes = %x, want %x", corrupted, clean)
+	}
+}
+
+func TestTryCorrectByDFUnsupportedDFReturnsFalse(t *testing.T) {
+	t.Parallel()
+
+	demod := New(WithErrorCorrection())
+	frame := []byte{0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+
+	if _, ok := demod.tryCorrectByDF(24, frame, 0); ok {
+		t.Error("ok=true on DF 24; want false (DF not in our overlay set)")
+	}
+}
+
+func TestTryCorrectByDFCleanDF11ReturnsFalse(t *testing.T) {
+	t.Parallel()
+
+	demod := New(WithErrorCorrection())
+	frame := []byte{0x58, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+
+	// residual=0 + DF 11: already clean, no correction needed.
+	if _, ok := demod.tryCorrectByDF(11, frame, 0); ok {
+		t.Error("ok=true on already-clean DF 11; want false")
+	}
+}
+
+func TestLearnICAOOnlyExtendedSquitter(t *testing.T) {
+	t.Parallel()
+
+	demod := New(WithErrorCorrection())
+
+	// DF 17 frame whose CRC happens to equal extracted AA: we
+	// fabricate this by computing CRC and using that as the AA we
+	// pretend the frame contains. Since the dispatcher reads
+	// bytes 1..3, we plant the residual into those bytes.
+	frame := []byte{
+		(17 << 3), 0x00, 0x00, 0x00,
+		0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	}
+
+	residual := CRC24(frame)
+	frame[1] = byte(residual >> 16) //nolint:gosec // residual is 24-bit; truncation to byte is intentional.
+	frame[2] = byte(residual >> 8)  //nolint:gosec // ditto.
+	frame[3] = byte(residual)       //nolint:gosec // ditto.
+
+	// Recompute residual now that bytes 1..3 changed; learnICAO
+	// uses the post-mutation residual as the comparison anchor.
+	demod.learnICAO(17, frame, CRC24(frame))
+
+	// We can't predict the new residual without recomputation —
+	// the point of this test is the *guard* logic, not the cache
+	// growth. So just verify that learnICAO is a no-op for non-ES
+	// DFs and short frames:
+	demod2 := New(WithErrorCorrection())
+	demod2.learnICAO(11, frame, residual)
+
+	if demod2.icaos.len() != 0 {
+		t.Error("learnICAO populated cache for DF 11; want no-op")
+	}
+
+	demod3 := New(WithErrorCorrection())
+	demod3.learnICAO(17, frame[:7], residual)
+
+	if demod3.icaos.len() != 0 {
+		t.Error("learnICAO populated cache for short frame; want no-op")
+	}
+}
+
+// bytesEqual is a tiny helper to keep the assertion above readable
+// without pulling bytes.Equal into the test file's already-busy
+// imports.
+func bytesEqual(left, right []byte) bool {
+	if len(left) != len(right) {
+		return false
+	}
+
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+
+	return true
+}
+
 func TestProcessLongFrameDFIs17(t *testing.T) {
 	t.Parallel()
 

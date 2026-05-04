@@ -44,18 +44,22 @@ const gainStageFlagAGC = -1
 // keeps run() tractable and lets parseConfig be tested in
 // isolation without spinning up a flag parser per test case.
 type config struct {
-	showVersion    bool
-	centerFreqHz   uint32
-	sampleRateHz   uint32
-	deviceIndex    int
-	gainTenthsDB   int
-	lnaGainStep    int // -1 = inherit from --gain / AGC
-	mixerGainStep  int
-	vgaGainStep    int
-	vgaGainCentiDB int // alternative to vgaGainStep; -32768 = unset
-	beastOutput    bool
-	probeStats     bool
-	autoGain       bool
+	showVersion     bool
+	centerFreqHz    uint32
+	sampleRateHz    uint32
+	deviceIndex     int
+	gainTenthsDB    int
+	lnaGainStep     int // -1 = inherit from --gain / AGC
+	mixerGainStep   int
+	vgaGainStep     int
+	vgaGainCentiDB  int // alternative to vgaGainStep; -32768 = unset
+	beastOutput     bool
+	probeStats      bool
+	autoGain        bool
+	errorCorrection bool
+
+	captureIQPath string
+	replayIQPath  string
 
 	ifBWCoarse int
 	ifBWFine   int
@@ -117,6 +121,18 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 		"power the dongle's bias-tee output on GPIO0: 0=off, 1=on; -1=leave the chip at its boot default. "+
 			"Most V3-class RTL-SDR dongles wire bias-tee to GPIO0; "+
 			"clones with non-standard wiring need a custom build.")
+	flagSet.StringVar(&cfg.captureIQPath, "capture-iq", "",
+		"during live streaming, also write the raw interleaved uint8 IQ stream to this file "+
+			"(rtl_sdr / dump1090 --ifile compatible). Useful for capturing a peak-traffic "+
+			"window once for repeatable replay-mode A/B testing.")
+	flagSet.StringVar(&cfg.replayIQPath, "replay-iq", "",
+		"replay raw IQ from this file instead of opening a USB device. Lets the demod "+
+			"options be A/B-tested against an identical input. Pair with --sample-rate "+
+			"matching the capture's rate. Mutually exclusive with --capture-iq.")
+	flagSet.BoolVar(&cfg.errorCorrection, "error-correction", false,
+		"enable Mode S single-bit error correction. Recovers DF 11 unsolicited "+
+			"and DF 17/18 frames via AA-extraction; recovers other DFs via an "+
+			"internal ICAO cache populated from clean DF 17/18 frames.")
 	flagSet.BoolVar(&cfg.beastOutput, "beast", false, "emit Mode-S Beast format on stdout (default: hex)")
 	flagSet.BoolVar(&cfg.autoGain, "auto-gain", false,
 		"run the auto-tune algorithm at Open: pin Mixer/VGA at max, walk LNA "+
@@ -239,11 +255,49 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
+	if cfg.captureIQPath != "" && cfg.replayIQPath != "" {
+		_, _ = fmt.Fprintln(stderr, "demod1090: --capture-iq and --replay-iq are mutually exclusive")
+
+		return 2
+	}
+
 	if cfg.probeStats {
 		return probeSignalStats(ctx, cfg, stderr)
 	}
 
+	if cfg.replayIQPath != "" {
+		return replayStream(ctx, cfg, stdout, stderr)
+	}
+
 	return runStream(ctx, cfg, stdout, stderr)
+}
+
+// replayStream runs the demod loop against a captured IQ file
+// instead of an open USB device. Skips sdr.Open entirely so the
+// path is repeatable across runs and works on hosts without an
+// SDR backend.
+func replayStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int {
+	reader, err := newIQFileReader(cfg.replayIQPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "demod1090: %v\n", err)
+
+		return 1
+	}
+
+	defer func() {
+		if cerr := reader.Close(); cerr != nil {
+			_, _ = fmt.Fprintf(stderr, "demod1090: %v\n", cerr)
+		}
+	}()
+
+	demodOpts := []demod.Option{demod.WithSampleRate(cfg.sampleRateHz)}
+	if cfg.errorCorrection {
+		demodOpts = append(demodOpts, demod.WithErrorCorrection())
+	}
+
+	dem := demod.New(demodOpts...)
+
+	return streamFrames(ctx, reader, dem.Process, cfg, stdout, stderr)
 }
 
 // agcSettleDelay is how long we wait between Open and reading
@@ -391,14 +445,38 @@ func runStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int {
 		}
 	}()
 
-	dem := demod.New(demod.WithSampleRate(cfg.sampleRateHz))
+	demodOpts := []demod.Option{demod.WithSampleRate(cfg.sampleRateHz)}
+	if cfg.errorCorrection {
+		demodOpts = append(demodOpts, demod.WithErrorCorrection())
+	}
 
-	return streamFrames(ctx, rcv, dem.Process, cfg, stdout, stderr)
+	dem := demod.New(demodOpts...)
+
+	var streamReader sampleReader = rcv
+
+	if cfg.captureIQPath != "" {
+		capture, cerr := newCaptureReader(rcv, cfg.captureIQPath)
+		if cerr != nil {
+			_, _ = fmt.Fprintf(stderr, "demod1090: %v\n", cerr)
+
+			return 1
+		}
+
+		defer func() {
+			if cerr := capture.Close(); cerr != nil {
+				_, _ = fmt.Fprintf(stderr, "demod1090: %v\n", cerr)
+			}
+		}()
+
+		streamReader = capture
+	}
+
+	return streamFrames(ctx, streamReader, dem.Process, cfg, stdout, stderr)
 }
 
 // streamFrames runs the read-demodulate-emit loop after the device
-// is open. Returns 0 on context cancellation (clean shutdown) and 1
-// on any non-cancel read error.
+// is open. Returns 0 on context cancellation, 0 on io.EOF (replay
+// file exhausted), and 1 on any other read error.
 func streamFrames(
 	ctx context.Context, rcv sampleReader, process processFunc,
 	cfg config, stdout, stderr io.Writer,
@@ -408,8 +486,18 @@ func streamFrames(
 
 	for {
 		count, err := rcv.Read(ctx, iqBuf)
+
+		// Process the bytes we got *before* deciding whether to
+		// exit on EOF — the last chunk of a replay file
+		// typically returns (n>0, io.EOF) in one call, and we
+		// want those samples demodulated.
+		if count > 0 {
+			encodeBuf = emitFrames(stdout, stderr, encodeBuf, process(iqBuf[:count]), cfg.beastOutput)
+		}
+
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+				errors.Is(err, io.EOF) {
 				return 0
 			}
 
@@ -417,20 +505,39 @@ func streamFrames(
 
 			return 1
 		}
-
-		for _, frame := range process(iqBuf[:count]) {
-			if cfg.beastOutput {
-				encodeBuf = encodeBeastFrame(encodeBuf[:0], frame, stderr)
-				if encodeBuf == nil {
-					continue
-				}
-
-				_, _ = stdout.Write(encodeBuf)
-			} else {
-				_, _ = fmt.Fprintln(stdout, hex.EncodeToString(frame.Bytes))
-			}
-		}
 	}
+}
+
+// emitFrames writes each demodulated frame to stdout in the
+// configured output format. encodeBuf is reused across the Beast
+// path so each call can return the (possibly-grown) backing
+// slice for the next iteration.
+//
+//nolint:revive // beastOutput is a configuration toggle, not a control-flow flag.
+func emitFrames(stdout, stderr io.Writer, encodeBuf []byte, frames []demod.Frame, beastOutput bool) []byte {
+	for _, frame := range frames {
+		if beastOutput {
+			encodeBuf = encodeBeastFrame(encodeBuf[:0], frame, stderr)
+			if encodeBuf == nil {
+				continue
+			}
+
+			_, _ = stdout.Write(encodeBuf)
+
+			continue
+		}
+
+		if frame.Errors > 0 {
+			_, _ = fmt.Fprintf(stdout, "%s !errors=%d\n",
+				hex.EncodeToString(frame.Bytes), frame.Errors)
+
+			continue
+		}
+
+		_, _ = fmt.Fprintln(stdout, hex.EncodeToString(frame.Bytes))
+	}
+
+	return encodeBuf
 }
 
 // encodeBeastFrame appends the Beast-framed encoding of frame to
