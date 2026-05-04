@@ -124,6 +124,28 @@ Gain flags resolve in this order:
 
 `-1` (the `sdr.GainAGC` sentinel) hands a stage back to the chip's AGC. AGC is the default for all three stages, but on every chain we've measured `--auto-gain` outperforms it by 4–53×; consider AGC the "library compatibility" default and `--auto-gain` the "I just want frames" default.
 
+## Example setups
+
+### Setup A — bare dongle, passive antenna
+
+Just the RTL-SDR with whatever antenna ships with it (or any 1090 MHz-tuned passive whip). No external amplifier, no SAW filter, nothing on the coax.
+
+```sh
+demod1090 --auto-gain
+```
+
+`--auto-gain` runs a closed-loop search at Open and lands on per-stage settings tailored to your chain. On a passive antenna this typically converges at LNA=15 / Mixer=15 / VGA=15 in one iteration and yields about **13×** more frames than `--gain 496` (librtlsdr's canonical 49.6 dB ladder).
+
+### Setup B — external LNA + SAW filter inline, bias-tee powered
+
+A V3-class RTL-SDR with a 1090 MHz SAW filter and an active LNA on the antenna coax, powered from the dongle's bias-tee output. Common upgrade: it pushes the noise figure down and clamps the front end to the band of interest.
+
+```sh
+demod1090 --auto-gain --bias-tee 1
+```
+
+`--bias-tee 1` switches GPIO0 high, sending 4.5 V up the coax to feed the external LNA. `--auto-gain` again picks all-stages-max in one iteration on this chain; total yield is roughly **53×** `--gain 496` on the same hardware. Remember to disable bias-tee (`--bias-tee 0`) before connecting any DC-coupled receiver downstream.
+
 ## License
 
 Business Source License 1.1. See `LICENSE`. Converts to Apache-2.0 on the change date.
