@@ -24,9 +24,8 @@ Early. The radio side is taking shape; the DSP side is stubbed.
   - PPM bit demod with exact 12/5 sample-per-bit ratio arithmetic.
   - DF / frame-length classifier and Mode S CRC-24 with self-cancelling parity.
   - `Demodulator.Process(iq) []Frame` orchestrator: magnitude → preamble → bits → CRC.
-- **Pending**
-  - End-to-end pipeline plumbing (`Receiver` → `Demodulator`) in `cmd/demod1090`.
-  - Beast / hex frame emission CLI.
+  - Mode-S Beast wire-format encoder.
+  - `cmd/demod1090` end-to-end pipeline: `sdr.Open` → `demod.New` → read/process loop → hex (default) or Beast (`--beast`) output, with Ctrl-C / SIGTERM clean shutdown.
 
 ## Scope
 
@@ -58,6 +57,29 @@ make           # fmt + vet + test (race + cover)
 make lint      # golangci-lint run ./...
 make build     # build cmd/demod1090 for the host
 ```
+
+## Usage
+
+```sh
+# Default: hex frames on stdout, Ctrl-C to stop.
+demod1090
+
+# Beast format for piping into tar1090 / readsb / dump1090:
+demod1090 --beast | nc -lq0 -p 30005
+
+# Override defaults:
+demod1090 --center-freq 1090000000 --sample-rate 2400000 \
+          --device 0 --gain -1
+```
+
+Flags:
+
+- `--center-freq` (default `1090000000` — Mode S 1090 MHz)
+- `--sample-rate` (default `2400000` — 2.4 MS/s)
+- `--device` (default `0` — first enumerated dongle)
+- `--gain` (default `-1` — tuner AGC; pin via tenths of dB, e.g. `496` for 49.6 dB)
+- `--beast` (default off — hex output)
+- `--version`
 
 ## License
 
