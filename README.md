@@ -19,10 +19,13 @@ Early. The radio side is taking shape; the DSP side is stubbed.
   - R820T / R860 tuner driver: detect, init register table, PLL synthesis (band selection + integer-N + 16-bit sigma-delta fractional), per-band setMux front-end configuration.
   - End-to-end `Open` flow: enumerate → claim → chip init → sample rate → tuner detect+init → centre-frequency lock.
   - Bulk-read URB ring: lazy-start on first `Read`, ring of 32 × 16 KiB URBs, drop-oldest backpressure with a dropped-chunk counter.
+  - I/Q magnitude LUT (256×256 → uint16 at package init).
+  - Mode S preamble detector at 2.4 MS/s (4-pulse pattern matcher).
+  - PPM bit demod with exact 12/5 sample-per-bit ratio arithmetic.
+  - DF / frame-length classifier and Mode S CRC-24 with self-cancelling parity.
+  - `Demodulator.Process(iq) []Frame` orchestrator: magnitude → preamble → bits → CRC.
 - **Pending**
-  - Magnitude LUT + 1090 MHz preamble detector.
-  - Magnitude LUT + 1090 MHz preamble detector.
-  - PPM bit demodulation + CRC-24 frame validation.
+  - End-to-end pipeline plumbing (`Receiver` → `Demodulator`) in `cmd/demod1090`.
   - Beast / hex frame emission CLI.
 
 ## Scope
