@@ -44,19 +44,20 @@ const gainStageFlagAGC = -1
 // keeps run() tractable and lets parseConfig be tested in
 // isolation without spinning up a flag parser per test case.
 type config struct {
-	showVersion     bool
-	centerFreqHz    uint32
-	sampleRateHz    uint32
-	deviceIndex     int
-	gainTenthsDB    int
-	lnaGainStep     int // -1 = inherit from --gain / AGC
-	mixerGainStep   int
-	vgaGainStep     int
-	vgaGainCentiDB  int // alternative to vgaGainStep; -32768 = unset
-	beastOutput     bool
-	probeStats      bool
-	autoGain        bool
-	errorCorrection bool
+	showVersion        bool
+	centerFreqHz       uint32
+	sampleRateHz       uint32
+	deviceIndex        int
+	gainTenthsDB       int
+	lnaGainStep        int // -1 = inherit from --gain / AGC
+	mixerGainStep      int
+	vgaGainStep        int
+	vgaGainCentiDB     int // alternative to vgaGainStep; -32768 = unset
+	beastOutput        bool
+	probeStats         bool
+	autoGain           bool
+	errorCorrection    bool
+	permissivePreamble bool
 
 	captureIQPath string
 	replayIQPath  string
@@ -129,6 +130,10 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 		"replay raw IQ from this file instead of opening a USB device. Lets the demod "+
 			"options be A/B-tested against an identical input. Pair with --sample-rate "+
 			"matching the capture's rate. Mutually exclusive with --capture-iq.")
+	flagSet.BoolVar(&cfg.permissivePreamble, "permissive-preamble", false,
+		"use a relaxed preamble detector that accepts marginal preambles. "+
+			"Pair with --error-correction; without it the output is dominated by "+
+			"random-CRC noise that downstream filters need to reject.")
 	flagSet.BoolVar(&cfg.errorCorrection, "error-correction", false,
 		"enable Mode S single-bit error correction. Recovers DF 11 unsolicited "+
 			"and DF 17/18 frames via AA-extraction; recovers other DFs via an "+
@@ -290,14 +295,30 @@ func replayStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int
 		}
 	}()
 
-	demodOpts := []demod.Option{demod.WithSampleRate(cfg.sampleRateHz)}
-	if cfg.errorCorrection {
-		demodOpts = append(demodOpts, demod.WithErrorCorrection())
-	}
-
-	dem := demod.New(demodOpts...)
+	dem := demod.New(buildDemodOptions(cfg)...)
 
 	return streamFrames(ctx, reader, dem.Process, cfg, stdout, stderr)
+}
+
+// buildDemodOptions assembles the demod.Option slice that
+// reflects the demod-side CLI flags (--error-correction,
+// --permissive-preamble). Pulled out so runStream and
+// replayStream stay in sync without copy-paste drift.
+func buildDemodOptions(cfg config) []demod.Option {
+	const maxOpts = 3 // sample rate + correction + permissive
+
+	opts := make([]demod.Option, 0, maxOpts)
+	opts = append(opts, demod.WithSampleRate(cfg.sampleRateHz))
+
+	if cfg.errorCorrection {
+		opts = append(opts, demod.WithErrorCorrection())
+	}
+
+	if cfg.permissivePreamble {
+		opts = append(opts, demod.WithPermissivePreamble())
+	}
+
+	return opts
 }
 
 // agcSettleDelay is how long we wait between Open and reading
@@ -445,12 +466,7 @@ func runStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int {
 		}
 	}()
 
-	demodOpts := []demod.Option{demod.WithSampleRate(cfg.sampleRateHz)}
-	if cfg.errorCorrection {
-		demodOpts = append(demodOpts, demod.WithErrorCorrection())
-	}
-
-	dem := demod.New(demodOpts...)
+	dem := demod.New(buildDemodOptions(cfg)...)
 
 	var streamReader sampleReader = rcv
 

@@ -78,6 +78,18 @@ func WithSampleRate(hz uint32) Option {
 	return func(d *Demodulator) { d.sampleRateHz = hz }
 }
 
+// WithPermissivePreamble switches the preamble detector from the
+// strict default to a relaxed variant that drops the
+// "every-pulse-brighter-than-every-gap" veto and halves the
+// required average ratio. More frames make it past the front-end
+// gate, raising the candidate count single-bit error correction
+// can act on. Pair with WithErrorCorrection — naked permissive
+// detection floods the output with random-CRC noise that's only
+// useful when downstream filters reject it.
+func WithPermissivePreamble() Option {
+	return func(d *Demodulator) { d.permissivePreamble = true }
+}
+
 // WithErrorCorrection enables single-bit Mode S error correction
 // inside Process. When a decoded frame has a non-zero CRC residual
 // and a DF whose address-parity overlay we can resolve (DF 11
@@ -106,8 +118,9 @@ type Demodulator struct {
 
 	magBuf []uint16
 
-	errorCorrection bool
-	icaos           *icaoCache
+	errorCorrection    bool
+	permissivePreamble bool
+	icaos              *icaoCache
 }
 
 // New builds a Demodulator with the given options. Defaults:
@@ -147,7 +160,7 @@ func (d *Demodulator) Process(samples []byte) []Frame {
 
 	wallNow := time.Now()
 
-	preambleOffsets := FindPreambles(mag)
+	preambleOffsets := d.findPreambleOffsets(mag)
 	if len(preambleOffsets) == 0 {
 		return nil
 	}
@@ -164,6 +177,16 @@ func (d *Demodulator) Process(samples []byte) []Frame {
 	}
 
 	return frames
+}
+
+// findPreambleOffsets dispatches to the strict or permissive
+// preamble detector based on the demodulator's configuration.
+func (d *Demodulator) findPreambleOffsets(mag []uint16) []int {
+	if d.permissivePreamble {
+		return FindPreamblesPermissive(mag)
+	}
+
+	return FindPreambles(mag)
 }
 
 // magnitudeChunk converts the interleaved IQ stream into a

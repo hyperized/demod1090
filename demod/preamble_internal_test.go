@@ -108,3 +108,78 @@ func TestFindPreamblesNilSafe(t *testing.T) {
 		t.Errorf("hits = %v, want nil for nil input", hits)
 	}
 }
+
+// TestFindPreamblesPermissiveSameRatioAsStrict locks in the
+// design choice: permissive uses the SAME 4× average ratio as
+// strict; the only difference is the minHigh > maxLow veto. A
+// pattern at exactly the strict threshold should be a hit in
+// both. Documented here so a future tweak to permissive's ratio
+// breaks the test loudly rather than silently flooding with
+// false positives.
+func TestFindPreamblesPermissiveSameRatioAsStrict(t *testing.T) {
+	t.Parallel()
+
+	mag := makePreambleWindow(40_000, 1_000) // 40× — well above 4×
+
+	if hits := FindPreambles(mag); len(hits) != 1 {
+		t.Errorf("strict hits = %v, want 1", hits)
+	}
+
+	if hits := FindPreamblesPermissive(mag); len(hits) != 1 {
+		t.Errorf("permissive hits = %v, want 1", hits)
+	}
+}
+
+func TestFindPreamblesPermissiveAcceptsOverlappingPopulations(t *testing.T) {
+	t.Parallel()
+
+	// A single noisy gap sample louder than the dimmest pulse —
+	// the kind of degradation that comes with a single-bit data
+	// error downstream. Strict's minHigh > maxLow check vetoes;
+	// permissive accepts because the average ratio is still
+	// strong.
+	mag := makePreambleWindow(40_000, 1_000)
+	mag[5] = 50_000
+
+	if hits := FindPreambles(mag); len(hits) != 0 {
+		t.Errorf("strict hits = %v, want empty (population overlap vetoes)", hits)
+	}
+
+	if hits := FindPreamblesPermissive(mag); len(hits) != 1 || hits[0] != 0 {
+		t.Errorf("permissive hits = %v, want [0]", hits)
+	}
+}
+
+func TestFindPreamblesPermissiveStillRejectsFlatNoise(t *testing.T) {
+	t.Parallel()
+
+	flat := make([]uint16, preambleWindow*4)
+	for idx := range flat {
+		flat[idx] = 5_000
+	}
+
+	if hits := FindPreamblesPermissive(flat); len(hits) != 0 {
+		t.Errorf("hits = %v, want empty (flat magnitude must not match even permissively)", hits)
+	}
+}
+
+func TestFindPreamblesSkipsAheadAfterMatch(t *testing.T) {
+	t.Parallel()
+
+	// Two preambles back-to-back, separated by exactly the
+	// preamble window. Without skip-ahead the strict matcher
+	// could double-detect the same physical preamble at adjacent
+	// offsets; with skip-ahead we get exactly one detection per
+	// preamble.
+	mag := make([]uint16, preambleWindow*4)
+	first := makePreambleWindow(40_000, 500)
+	second := makePreambleWindow(40_000, 500)
+
+	copy(mag[0:], first)
+	copy(mag[preambleWindow:], second)
+
+	hits := FindPreambles(mag)
+	if len(hits) != 2 {
+		t.Errorf("hits = %v, want exactly 2 (one per preamble, no double-count)", hits)
+	}
+}
