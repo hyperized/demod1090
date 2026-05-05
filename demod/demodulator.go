@@ -260,30 +260,30 @@ func (d *Demodulator) tryDecodeFrame(mag []uint16, preambleOffset int, chunkStar
 
 // learnICAO opportunistically populates the cache. For DF 17 / 18
 // the AA (announced-address) field in bytes 1-3 *is* the
-// broadcasting aircraft's ICAO; on a clean frame the CRC residual
-// also equals AA (per the Mode S address-parity overlay). The two
-// matching is a strong signal that AA is real and not part of a
-// corrupt payload, so we only cache when both sides agree.
+// broadcasting aircraft's ICAO. Extended squitter uses plain CRC
+// (no address-parity overlay), so a clean frame has residual == 0;
+// when the CRC checks out the AA field is trustworthy and we
+// admit it to the cache.
 func (d *Demodulator) learnICAO(df uint8, bytes []byte, residual uint32) {
 	if !isExtendedSquitterDF(df) || len(bytes) != LongFrameBytes {
 		return
 	}
 
-	aa := extractAA(bytes)
-	if aa == residual {
-		d.icaos.add(aa)
+	if residual == 0 {
+		d.icaos.add(extractAA(bytes))
 	}
 }
 
 // tryCorrectByDF dispatches to per-DF correction strategies:
 //
-//   - DF 11 (all-call reply): zero address overlay; pass 0 as the
-//     expected syndrome to CorrectSingleBitError.
-//   - DF 17/18 (extended squitter): the AA field in bytes 1-3
-//     names the broadcasting aircraft's ICAO directly. Try that
-//     first — it covers the ~80 % of single-bit errors that don't
-//     land inside AA itself. If it fails, walk the cache for a
-//     fix targeting an AA-field bit error.
+//   - DF 11 (all-call reply): zero interrogator overlay on the
+//     unsolicited squitter; pass 0 as the expected syndrome to
+//     CorrectSingleBitError.
+//   - DF 17/18 (extended squitter): plain CRC, no overlay — a
+//     clean frame has residual == 0. Pass 0 as the expected
+//     syndrome; the syndrome table tells us which single bit
+//     flipped (including bits inside the AA field, since the
+//     check is independent of AA's value).
 //   - DF 0/4/5/16/20/21 (surveillance / Comm-A/B/D): the address
 //     overlay is the *addressed* aircraft's ICAO, never present
 //     in the message body. Cache lookup is the only handle.
@@ -299,12 +299,11 @@ func (d *Demodulator) tryCorrectByDF(downlinkFormat uint8, bytes []byte, residua
 	}
 
 	if isExtendedSquitterDF(downlinkFormat) && len(bytes) == LongFrameBytes {
-		aa := extractAA(bytes)
-		if aa == residual {
+		if residual == 0 {
 			return nil, false // already a clean DF 17/18
 		}
 
-		if corrected, _, ok := CorrectSingleBitError(bytes, aa); ok {
+		if corrected, _, ok := CorrectSingleBitError(bytes, 0); ok {
 			return corrected, true
 		}
 	}

@@ -456,42 +456,77 @@ func TestTryCorrectByDFCleanDF11ReturnsFalse(t *testing.T) {
 func TestLearnICAOOnlyExtendedSquitter(t *testing.T) {
 	t.Parallel()
 
-	demod := New(WithErrorCorrection())
+	// Build a CRC-clean DF 17 long frame: 11-byte header (DF + AA +
+	// ME) followed by the 3-byte parity that makes CRC24(frame) = 0.
+	const wantICAO uint32 = 0x4ca7b1
 
-	// DF 17 frame whose CRC happens to equal extracted AA: we
-	// fabricate this by computing CRC and using that as the AA we
-	// pretend the frame contains. Since the dispatcher reads
-	// bytes 1..3, we plant the residual into those bytes.
-	frame := []byte{
-		(17 << 3), 0x00, 0x00, 0x00,
-		0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	header := []byte{
+		(17 << 3), 0x4c, 0xa7, 0xb1, // DF 17, AA = 0x4ca7b1
+		0x58, 0xc3, 0x82, 0xd6, 0x90, 0xc8, 0xac,
+	}
+	frame := AppendCRC24(header)
+
+	if got := CRC24(frame); got != 0 {
+		t.Fatalf("synthetic DF 17 frame is not CRC-clean: residual = %#x", got)
 	}
 
-	residual := CRC24(frame)
-	frame[1] = byte(residual >> 16) //nolint:gosec // residual is 24-bit; truncation to byte is intentional.
-	frame[2] = byte(residual >> 8)  //nolint:gosec // ditto.
-	frame[3] = byte(residual)       //nolint:gosec // ditto.
-
-	// Recompute residual now that bytes 1..3 changed; learnICAO
-	// uses the post-mutation residual as the comparison anchor.
+	demod := New(WithErrorCorrection())
 	demod.learnICAO(17, frame, CRC24(frame))
 
-	// We can't predict the new residual without recomputation —
-	// the point of this test is the *guard* logic, not the cache
-	// growth. So just verify that learnICAO is a no-op for non-ES
-	// DFs and short frames:
+	if !demod.icaos.contains(wantICAO) {
+		t.Errorf("learnICAO did not cache AA %#x from clean DF 17 frame", wantICAO)
+	}
+
+	// Guard: learnICAO must be a no-op for non-ES DFs and short
+	// frames, even when residual happens to be zero.
 	demod2 := New(WithErrorCorrection())
-	demod2.learnICAO(11, frame, residual)
+	demod2.learnICAO(11, frame, 0)
 
 	if demod2.icaos.len() != 0 {
 		t.Error("learnICAO populated cache for DF 11; want no-op")
 	}
 
 	demod3 := New(WithErrorCorrection())
-	demod3.learnICAO(17, frame[:7], residual)
+	demod3.learnICAO(17, frame[:7], 0)
 
 	if demod3.icaos.len() != 0 {
 		t.Error("learnICAO populated cache for short frame; want no-op")
+	}
+}
+
+// TestTryCorrectByDFExtendedSquitterDirectRecovery covers the
+// happy path for DF 17/18: a CRC-clean frame is corrupted by one
+// bit, and CorrectSingleBitError(bytes, 0) recovers it directly
+// from the syndrome table — no ICAO cache required. This is the
+// path that fires for ~80 % of single-bit ES errors in practice.
+func TestTryCorrectByDFExtendedSquitterDirectRecovery(t *testing.T) {
+	t.Parallel()
+
+	header := []byte{
+		(17 << 3), 0x4c, 0xa7, 0xb1,
+		0x58, 0xc3, 0x82, 0xd6, 0x90, 0xc8, 0xac,
+	}
+	clean := AppendCRC24(header)
+
+	if got := CRC24(clean); got != 0 {
+		t.Fatalf("synthetic DF 17 frame is not CRC-clean: residual = %#x", got)
+	}
+
+	const errorBit = 42
+
+	corrupt := make([]byte, len(clean))
+	copy(corrupt, clean)
+	corrupt[errorBit/BitsPerByte] ^= bitMaskMSBFirst(errorBit)
+
+	demod := New(WithErrorCorrection())
+
+	corrected, ok := demod.tryCorrectByDF(17, corrupt, CRC24(corrupt))
+	if !ok {
+		t.Fatal("tryCorrectByDF ok=false on DF 17 with single-bit error; want true")
+	}
+
+	if !bytesEqual(corrected, clean) {
+		t.Errorf("corrected bytes = %x, want %x", corrected, clean)
 	}
 }
 

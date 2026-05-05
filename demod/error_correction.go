@@ -10,12 +10,12 @@ import "fmt"
 //
 //     CRC(R) = CRC(T) ⊕ CRC(E)
 //
-// On a clean frame CRC(T) equals the "expected" residual — the
-// address-parity overlay the transmitter folded into the parity
-// bits. For DF 17/18 (extended squitter) that's the broadcasting
-// aircraft's 24-bit ICAO; for DF 11 unsolicited all-call replies
-// it's zero; for DF 4/5/16/20/21 it's the addressed aircraft's
-// ICAO. Each call site picks its own expected value.
+// On a clean frame CRC(T) equals the "expected" residual — what
+// the transmitter folded into the parity bits. For DF 17/18
+// (extended squitter) and DF 11 unsolicited that's zero (plain
+// CRC, no overlay); for DF 4/5/16/20/21 it's the addressed
+// aircraft's 24-bit ICAO (address-parity overlay). Each call site
+// picks its own expected value.
 //
 // For a single-bit error pattern E_k — one bit set at position k —
 // CRC(E_k) is a known constant. Precomputing those constants for
@@ -107,11 +107,11 @@ func syndromeCollisionMsg(frameBytes, newPos, existingPos int, syndrome uint32) 
 }
 
 // CorrectSingleBitError attempts to recover a single-bit
-// transmission error in `frame`. The caller supplies the address-
-// parity overlay it expects on a clean frame (`expectedSyndrome`):
-// the broadcasting / addressed ICAO for DF 17/18 / DF 4/5/20/21,
-// the interrogator ID for DF 11, or zero for DF 11 unsolicited
-// replies.
+// transmission error in `frame`. The caller supplies the residual
+// it expects on a clean frame (`expectedSyndrome`): zero for
+// DF 11 unsolicited / DF 17 / DF 18 (plain CRC), the addressed
+// aircraft's ICAO for DF 4/5/16/20/21, or the interrogator ID for
+// solicited DF 11.
 //
 // Returns:
 //

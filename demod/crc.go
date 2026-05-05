@@ -5,11 +5,14 @@ package demod
 //
 // Every Mode S downlink frame carries a 24-bit parity field at
 // the tail. Receivers validate the frame by computing the CRC of
-// the full frame (message + parity); the result equals the
-// "address parity" (AP) — typically the broadcasting aircraft's
-// ICAO 24-bit address (DF 17/18 ES, DF 20/21 Comm-B), an
-// interrogator ID (DF 4/5 surveillance), or a known constant
-// (DF 11 all-call).
+// the full frame (message + parity); the result is the residual.
+// For unsolicited broadcasts (DF 11 acquisition squitter, DF 17 /
+// 18 extended squitter) the parity field is plain CRC with no
+// overlay, so a clean frame has residual = 0. For interrogated
+// replies (DF 0/4/5/16/20/21) the parity is the CRC XORed with
+// the addressed aircraft's 24-bit ICAO ("address-parity overlay"),
+// so residual = ICAO; the demod cannot validate by CRC alone here
+// and downstream needs an ICAO roster.
 //
 // Generator polynomial:
 //
@@ -24,19 +27,14 @@ package demod
 // -----------------
 // What "valid" means depends on the DF:
 //
-//   - DF 17/18 (ES) — CRC equals the broadcasting aircraft's
-//     24-bit ICAO. Any value is plausible; the demod cannot
-//     reject by CRC alone, downstream needs an ICAO roster.
-//   - DF 11 (all-call) — CRC equals the interrogator ID, which
-//     is conventionally zero for unsolicited replies; non-zero
-//     CRC indicates a corrupt frame.
-//   - DF 0/4/5/16/20/21 — CRC equals the ICAO of the addressed
-//     aircraft. Same as DF 17 — needs an ICAO roster to validate.
+//   - DF 17/18 (ES) and DF 11 unsolicited — clean residual is
+//     zero; non-zero residual indicates a corrupt frame.
+//   - DF 0/4/5/16/20/21 — residual equals the ICAO of the
+//     addressed aircraft; the demod cannot reject by CRC alone
+//     and downstream needs an ICAO roster.
 //
 // CRC24 returns the raw checksum so callers can apply whatever
-// policy fits their use case. The orchestrator chooses to accept
-// frames where the CRC is plausibly an ICAO (24-bit non-zero) and
-// leaves stricter validation to the decoder library.
+// policy fits their use case.
 
 const (
 	// crcPoly is the 24-bit feedback form of the Mode S
