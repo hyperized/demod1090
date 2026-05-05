@@ -54,6 +54,7 @@ type config struct {
 	vgaGainStep        int
 	vgaGainCentiDB     int // alternative to vgaGainStep; -32768 = unset
 	beastOutput        bool
+	decodeOutput       bool
 	probeStats         bool
 	autoGain           bool
 	errorCorrection    bool
@@ -145,6 +146,9 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 			"and DF 17/18 frames via AA-extraction; recovers other DFs via an "+
 			"internal ICAO cache populated from clean DF 17/18 frames.")
 	flagSet.BoolVar(&cfg.beastOutput, "beast", false, "emit Mode-S Beast format on stdout (default: hex)")
+	flagSet.BoolVar(&cfg.decodeOutput, "decode", false,
+		"decode each frame via the modes package and print structured per-DF lines on stdout. "+
+			"Mutually exclusive with --beast.")
 	flagSet.BoolVar(&cfg.autoGain, "auto-gain", false,
 		"run the auto-tune algorithm at Open: pin Mixer/VGA at max, walk LNA "+
 			"down until the chip's IF AGC stops demanding aggressive attenuation. "+
@@ -282,6 +286,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	if cfg.captureIQPath != "" && cfg.replayIQPath != "" {
 		_, _ = fmt.Fprintln(stderr, "demod1090: --capture-iq and --replay-iq are mutually exclusive")
+
+		return 2
+	}
+
+	if cfg.beastOutput && cfg.decodeOutput {
+		_, _ = fmt.Fprintln(stderr, "demod1090: --beast and --decode are mutually exclusive")
 
 		return 2
 	}
@@ -522,7 +532,7 @@ func streamFrames(
 		// typically returns (n>0, io.EOF) in one call, and we
 		// want those samples demodulated.
 		if count > 0 {
-			encodeBuf = emitFrames(stdout, stderr, encodeBuf, process(iqBuf[:count]), cfg.beastOutput)
+			encodeBuf = emitFrames(stdout, stderr, encodeBuf, process(iqBuf[:count]), cfg)
 		}
 
 		if err != nil {
@@ -539,32 +549,28 @@ func streamFrames(
 }
 
 // emitFrames writes each demodulated frame to stdout in the
-// configured output format. encodeBuf is reused across the Beast
-// path so each call can return the (possibly-grown) backing
+// configured output format: Beast binary, decoded human-readable
+// lines, or hex (the default). encodeBuf is reused across the
+// Beast path so each call can return the (possibly-grown) backing
 // slice for the next iteration.
-//
-//nolint:revive // beastOutput is a configuration toggle, not a control-flow flag.
-func emitFrames(stdout, stderr io.Writer, encodeBuf []byte, frames []demod.Frame, beastOutput bool) []byte {
+func emitFrames(stdout, stderr io.Writer, encodeBuf []byte, frames []demod.Frame, cfg config) []byte {
 	for _, frame := range frames {
-		if beastOutput {
+		switch {
+		case cfg.beastOutput:
 			encodeBuf = encodeBeastFrame(encodeBuf[:0], frame, stderr)
 			if encodeBuf == nil {
 				continue
 			}
 
 			_, _ = stdout.Write(encodeBuf)
-
-			continue
-		}
-
-		if frame.Errors > 0 {
+		case cfg.decodeOutput:
+			_, _ = fmt.Fprintln(stdout, formatDecoded(frame))
+		case frame.Errors > 0:
 			_, _ = fmt.Fprintf(stdout, "%s !errors=%d\n",
 				hex.EncodeToString(frame.Bytes), frame.Errors)
-
-			continue
+		default:
+			_, _ = fmt.Fprintln(stdout, hex.EncodeToString(frame.Bytes))
 		}
-
-		_, _ = fmt.Fprintln(stdout, hex.EncodeToString(frame.Bytes))
 	}
 
 	return encodeBuf
