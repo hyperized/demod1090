@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hyperized/demod1090/beast"
+	"github.com/hyperized/demod1090/beastsrv"
 	"github.com/hyperized/demod1090/demod"
 )
 
@@ -339,7 +341,7 @@ func TestStreamFramesContextCanceled(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 
-	code := streamFrames(t.Context(), rcv, emptyProcess, config{}, &stdout, &stderr)
+	code := streamFrames(t.Context(), rcv, emptyProcess, config{}, nil, &stdout, &stderr)
 	if code != 0 {
 		t.Errorf("streamFrames = %d, want 0 (canceled is clean shutdown)", code)
 	}
@@ -358,7 +360,7 @@ func TestStreamFramesDeadlineExceeded(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 
-	code := streamFrames(t.Context(), rcv, emptyProcess, config{}, &stdout, &stderr)
+	code := streamFrames(t.Context(), rcv, emptyProcess, config{}, nil, &stdout, &stderr)
 	if code != 0 {
 		t.Errorf("streamFrames = %d, want 0 (deadline is clean shutdown)", code)
 	}
@@ -373,7 +375,7 @@ func TestStreamFramesReadErrorReturns1(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 
-	code := streamFrames(t.Context(), rcv, emptyProcess, config{}, &stdout, &stderr)
+	code := streamFrames(t.Context(), rcv, emptyProcess, config{}, nil, &stdout, &stderr)
 	if code != 1 {
 		t.Errorf("streamFrames = %d, want 1 (read error)", code)
 	}
@@ -402,7 +404,7 @@ func TestStreamFramesEmitsHexFrame(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 
-	code := streamFrames(t.Context(), rcv, process, config{}, &stdout, &stderr)
+	code := streamFrames(t.Context(), rcv, process, config{}, nil, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("streamFrames = %d, want 0", code)
 	}
@@ -432,7 +434,7 @@ func TestStreamFramesEmitsBeastFrame(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 
-	code := streamFrames(t.Context(), rcv, process, config{beastOutput: true}, &stdout, &stderr)
+	code := streamFrames(t.Context(), rcv, process, config{beastOutput: true}, nil, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("streamFrames = %d, want 0", code)
 	}
@@ -464,7 +466,7 @@ func TestStreamFramesSkipsBeastEncodeFailure(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 
-	code := streamFrames(t.Context(), rcv, process, config{beastOutput: true}, &stdout, &stderr)
+	code := streamFrames(t.Context(), rcv, process, config{beastOutput: true}, nil, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("streamFrames = %d, want 0 (skip-and-continue)", code)
 	}
@@ -481,6 +483,141 @@ func TestStreamFramesSkipsBeastEncodeFailure(t *testing.T) {
 // emptyProcess is the default no-frame process function for tests
 // that don't exercise the output branches.
 func emptyProcess(_ []byte) []demod.Frame { return nil }
+
+func TestToBeastFrame(t *testing.T) {
+	t.Parallel()
+
+	frame := demod.Frame{
+		Bytes:      []byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11},
+		Mag:        0xFF00,
+		SampleTime: 1000,
+	}
+
+	got := toBeastFrame(frame)
+
+	if got.Ticks12MHz != 5000 {
+		t.Errorf("Ticks12MHz = %d, want 5000 (1000 sample ticks * 5)", got.Ticks12MHz)
+	}
+
+	if got.SignalLevel != 0xFF {
+		t.Errorf("SignalLevel = %#x, want 0xFF (top byte of 0xFF00)", got.SignalLevel)
+	}
+
+	if len(got.Bytes) != 7 {
+		t.Errorf("len(Bytes) = %d, want 7", len(got.Bytes))
+	}
+}
+
+func TestPublisherForNilSrvReturnsTrueNil(t *testing.T) {
+	t.Parallel()
+
+	// Pass a true nil — publisherFor must return a true-nil
+	// interface, not the (*Server)(nil) typed-nil that would
+	// fail `publisher != nil` checks downstream.
+	publisher := publisherFor(nil)
+	if publisher != nil {
+		t.Error("publisherFor(nil) returned a non-nil interface; will misfire downstream")
+	}
+}
+
+func TestPublisherForNonNilSrvReturnsItself(t *testing.T) {
+	t.Parallel()
+
+	srv := beastsrv.NewServer()
+
+	publisher := publisherFor(srv)
+	if publisher == nil {
+		t.Error("publisherFor(non-nil) returned nil")
+	}
+}
+
+func TestStartBeastServerDisabledReturnsNoop(t *testing.T) {
+	t.Parallel()
+
+	var stderr bytes.Buffer
+
+	srv, shutdown, code := startBeastServer(t.Context(), config{}, &stderr)
+	if srv != nil {
+		t.Error("startBeastServer with empty addr returned non-nil server")
+	}
+
+	if shutdown == nil {
+		t.Error("startBeastServer must always return a non-nil shutdown func")
+	}
+
+	if code != 0 {
+		t.Errorf("startBeastServer with empty addr returned code %d, want 0", code)
+	}
+
+	// Shutdown should be safely callable.
+	shutdown()
+}
+
+func TestStartBeastServerBindsAndShutsDown(t *testing.T) {
+	t.Parallel()
+
+	var stderr bytes.Buffer
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	srv, shutdown, code := startBeastServer(ctx, config{beastListenAddr: "127.0.0.1:0"}, &stderr)
+	if code != 0 {
+		t.Fatalf("startBeastServer code = %d, want 0; stderr = %q", code, stderr.String())
+	}
+
+	if srv == nil {
+		t.Fatal("startBeastServer returned nil server on happy path")
+	}
+
+	// Bind should have surfaced an info-style message about the
+	// listen address.
+	if !strings.Contains(stderr.String(), "beast-listen serving on") {
+		t.Errorf("stderr missing serving line; got %q", stderr.String())
+	}
+
+	cancel()
+	shutdown()
+}
+
+func TestEmitFramesInvokesPublisher(t *testing.T) {
+	t.Parallel()
+
+	captured := make([]beast.Frame, 0, 1)
+	publisher := capturingPublisher{onPublish: func(f beast.Frame) {
+		captured = append(captured, f)
+	}}
+
+	frame := demod.Frame{
+		Bytes:      []byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11},
+		Mag:        0xFF00,
+		SampleTime: 100,
+	}
+
+	var stdout, stderr bytes.Buffer
+
+	encodeBuf := emitFrames(&stdout, &stderr, nil, []demod.Frame{frame}, config{}, publisher)
+	if encodeBuf != nil {
+		t.Errorf("emitFrames returned non-nil encodeBuf on non-beast path; got %v", encodeBuf)
+	}
+
+	if len(captured) != 1 {
+		t.Fatalf("publisher saw %d frames, want 1", len(captured))
+	}
+
+	if captured[0].SignalLevel != 0xFF {
+		t.Errorf("captured frame SignalLevel = %#x, want 0xFF", captured[0].SignalLevel)
+	}
+}
+
+// capturingPublisher records every Publish into onPublish. Used by
+// TestEmitFramesInvokesPublisher to verify the emit path fans into
+// the framePublisher hook.
+type capturingPublisher struct {
+	onPublish func(beast.Frame)
+}
+
+func (c capturingPublisher) Publish(frame beast.Frame) { c.onPublish(frame) }
 
 func TestEncodeBeastFrameInvalidLengthLogsAndReturnsNil(t *testing.T) {
 	t.Parallel()

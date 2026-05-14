@@ -35,6 +35,7 @@ End-to-end pipeline working on real hardware: enumerate → init → tune → st
   - Shape-aware permissive preamble detector (`demod.WithPermissivePreamble()` / `--permissive-preamble`): replaces strict's all-pairs `minHigh > maxLow` veto with a per-edge structural test (each pulse sample must outshine its directly adjacent gap samples), keeping the same 4× average-ratio floor. Pair with `--error-correction` to feed the correction path more candidates without flooding output with random-CRC noise.
   - IQ capture / replay (`--capture-iq` / `--replay-iq`): write the raw interleaved uint8 IQ stream to a file while live streaming, or replay a captured file (rtl_sdr / dump1090 `--ifile` compatible) instead of opening a USB device. Lets demod options be A/B-tested deterministically against an identical input.
   - TCXO ppm correction (`sdr.WithFrequencyCorrection(ppm)` / `--ppm`): trims the chip's effective reference crystal so both `rsamp_ratio` (sample rate) and the R860 PLL (centre frequency) compensate for a drifty TCXO. Clamped to ±1000 ppm to match librtlsdr's `rtlsdr_set_freq_correction` range.
+  - Mode-S Beast TCP fanout server (`beastsrv` package + `--beast-listen ADDR`): non-blocking publish from the demod hot path, per-client bounded buffers, per-client writer goroutines, drop-on-slow-client policy so one stalled consumer never backpressures the others. Stdlib `net` only, no third-party deps.
 
 ## Scope
 
@@ -52,19 +53,35 @@ RTL-SDR dongle (RTL2832U demodulator + R860 tuner) on a Linux host.
 ## Layout
 
 ```
-sdr/         radio layer (RTL2832U + R860 over usbfs)
-demod/       DSP layer (magnitude, preamble, PPM bits, CRC)
-beast/       Beast frame encoder
+demod/          DSP layer (magnitude, preamble, PPM bits, CRC, single-bit error correction)
+beast/          Mode-S Beast wire-format encoder
+beastsrv/       Mode-S Beast TCP fanout server (stdlib net only)
 cmd/demod1090/  CLI entry point
-testdata/    captured IQ samples for tests
 ```
+
+The radio layer (RTL2832U + R860 over usbfs) lives in the external `github.com/hyperized/rtl2832u` module; structured Mode-S frame decoding for `--decode` lives in `github.com/hyperized/modes`. Both are pinned in `go.mod`.
 
 ## Build & test
 
 ```sh
-make           # fmt + vet + test (race + cover)
-make lint      # golangci-lint run ./...
-make build     # build cmd/demod1090 for the host
+make                 # fmt + vet + test (race + cover) — the default
+make lint            # golangci-lint run ./...
+make cover           # write coverage.html alongside coverage.out
+make build           # build cmd/demod1090 for the host
+make build-aarch64   # cross-compile cmd/demod1090 for linux/arm64
+```
+
+Integration tests live behind the `integration` build tag and stay out of the default `make test` so they don't fight for ports on developer machines:
+
+```sh
+go test -race -tags integration ./...
+```
+
+Fuzz corpora ship with the repo. Re-running a fuzz target for a fresh corpus:
+
+```sh
+go test -run=^$ -fuzz=FuzzCRC24 -fuzztime=30s ./demod
+go test -run=^$ -fuzz=FuzzDecodeBitsPhase -fuzztime=30s ./demod
 ```
 
 ## Usage
@@ -80,6 +97,9 @@ demod1090 --auto-gain
 
 # Beast format for piping into tar1090 / readsb / dump1090:
 demod1090 --beast | nc -lq0 -p 30005
+
+# Serve Beast over TCP to one or many networked consumers (see "Networked operation"):
+demod1090 --auto-gain --beast-listen :30005
 
 # librtlsdr-compatible single knob (49.6 dB, the same scale dump1090 uses):
 demod1090 --gain 496
@@ -107,6 +127,8 @@ Flags:
 - `--sample-rate` (default `2400000` — 2.4 MS/s)
 - `--device` (default `0` — first enumerated dongle)
 - `--beast` (default off — hex output)
+- `--beast-listen <addr>` (default unset — serve Beast over TCP to networked consumers on the given address; pass `:30005` to match the dump1090 / readsb / tar1090 default. Runs alongside stdout — see "Networked operation".)
+- `--decode` (default off — parse each frame via the modes package and print structured per-DF lines on stdout; mutually exclusive with `--beast`)
 - `--error-correction` (default off — opt in to single-bit Mode S CRC recovery)
 - `--permissive-preamble` (default off — shape-aware detector that admits more candidates; pair with `--error-correction`)
 - `--capture-iq <path>` (default unset — also write raw IQ to disk while streaming)
@@ -145,6 +167,42 @@ demod1090 --auto-gain --bias-tee 1
 ```
 
 `--bias-tee 1` switches GPIO0 high, sending 4.5 V up the coax to feed the external LNA. `--auto-gain` again picks all-stages-max in one iteration on this chain; total yield is roughly **53×** `--gain 496` on the same hardware. Remember to disable bias-tee (`--bias-tee 0`) before connecting any DC-coupled receiver downstream.
+
+## Networked operation
+
+`--beast-listen ADDR` adds an embedded TCP server that fans Mode-S Beast frames out to every connected downstream consumer (readsb, tar1090, virtualradar, dump1090, FlightAware feeders). It runs **alongside** the existing stdout output, so you can pipe hex to a local tail and serve Beast to the network from the same process.
+
+`:30005` is the de-facto Beast TCP port — dump1090, readsb, tar1090, and virtualradar all default to it on their Beast-input side, so binding `--beast-listen :30005` means downstream tools connect with their stock configuration.
+
+The two-host split:
+
+```sh
+# Radio host: pin the SDR, run auto-gain, and serve Beast on the canonical port.
+demod1090 --auto-gain --beast-listen :30005
+```
+
+```sh
+# Consumer host: any tool that speaks Beast over TCP works.
+readsb --net --net-only --net-connector RADIO_HOST,30005,beast_in
+```
+
+```sh
+# Quick sanity check from any machine:
+nc RADIO_HOST 30005 | xxd | head
+# Look for 0x1a frame-start magic followed by 0x32 (short) or 0x33 (long).
+```
+
+Single-host loopback works too — bind `127.0.0.1:30005` to keep the port off the LAN entirely.
+
+The server is non-blocking by construction: each connected client has its own bounded outbound buffer and dedicated writer goroutine. A slow consumer drops frames on its own connection without affecting the demod hot path or the other connected clients. Per-client drops are summarised in a single log line per second so a flooded client doesn't dominate the log.
+
+If the bind fails (the most common cause is another process already on the port), the surfaced error includes the address and an actionable hint, e.g.:
+
+```
+demod1090: beastsrv: listen ":30005": ... (another process may be bound to this port; check with `lsof -i :30005`)
+```
+
+No TLS, no auth, no rate limiting — this is an open TCP port designed for LAN deployment. Restrict access at the firewall.
 
 ## License
 

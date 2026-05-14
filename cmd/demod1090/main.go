@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/hyperized/demod1090/beast"
+	"github.com/hyperized/demod1090/beastsrv"
 	"github.com/hyperized/demod1090/demod"
 	"github.com/hyperized/rtl2832u"
 )
@@ -62,6 +63,8 @@ type config struct {
 
 	captureIQPath string
 	replayIQPath  string
+
+	beastListenAddr string
 
 	ifBWCoarse int
 	ifBWFine   int
@@ -149,6 +152,13 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 	flagSet.BoolVar(&cfg.decodeOutput, "decode", false,
 		"decode each frame via the modes package and print structured per-DF lines on stdout. "+
 			"Mutually exclusive with --beast.")
+	flagSet.StringVar(&cfg.beastListenAddr, "beast-listen", "",
+		"listen on this address (e.g. \":30005\") and serve Mode-S Beast frames over TCP to every "+
+			"connected consumer (readsb, tar1090, virtualradar, FlightAware feeders). The Beast TCP "+
+			"convention is :30005 — downstream tools default to that port on their Beast-input side, "+
+			"so pass --beast-listen :30005 for the friction-free path. Runs alongside the configured "+
+			"stdout output; does NOT replace --beast or --decode. Empty (default) disables the server. "+
+			"On bind failure the error message includes a hint to run lsof -i on the address.")
 	flagSet.BoolVar(&cfg.autoGain, "auto-gain", false,
 		"run the auto-tune algorithm at Open: pin Mixer/VGA at max, walk LNA "+
 			"down until the chip's IF AGC stops demanding aggressive attenuation. "+
@@ -327,7 +337,13 @@ func replayStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int
 
 	dem := demod.New(buildDemodOptions(cfg)...)
 
-	return streamFrames(ctx, reader, dem.Process, cfg, stdout, stderr)
+	srv, shutdown, code := startBeastServer(ctx, cfg, stderr)
+	if code != 0 {
+		return code
+	}
+	defer shutdown()
+
+	return streamFrames(ctx, reader, dem.Process, cfg, publisherFor(srv), stdout, stderr)
 }
 
 // buildDemodOptions assembles the demod.Option slice that
@@ -511,15 +527,130 @@ func runStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int {
 		streamReader = capture
 	}
 
-	return streamFrames(ctx, streamReader, dem.Process, cfg, stdout, stderr)
+	srv, shutdown, code := startBeastServer(ctx, cfg, stderr)
+	if code != 0 {
+		return code
+	}
+	defer shutdown()
+
+	return streamFrames(ctx, streamReader, dem.Process, cfg, publisherFor(srv), stdout, stderr)
+}
+
+// publisherFor lifts a *beastsrv.Server into the framePublisher
+// interface, but returns a true-nil interface when srv is nil.
+// Without this lift the Go interface-vs-typed-nil pitfall would
+// bite: assigning (*Server)(nil) to a framePublisher variable
+// produces a non-nil interface that subsequently dereferences a
+// nil receiver on Publish.
+//
+//nolint:ireturn // streamFrames accepts framePublisher; this helper returns a true-nil to opt out of publish.
+func publisherFor(srv *beastsrv.Server) framePublisher {
+	if srv == nil {
+		return nil
+	}
+
+	return srv
+}
+
+// startBeastServer brings up the optional TCP fanout server when
+// --beast-listen is set. Returns:
+//
+//   - publisher: a framePublisher streamFrames threads through to
+//     emitFrames. nil when the server is disabled — callers
+//     happily pass nil downstream without per-frame branching.
+//   - shutdown: a deferred-cleanup function. Always non-nil so
+//     callers can `defer shutdown()` unconditionally; the no-op
+//     case is the cheapest possible early return.
+//   - code: 0 on success or no-op, non-zero exit code on failure
+//     (matches the rest of the CLI's exit-code convention so
+//     callers can short-circuit on a non-zero return).
+func startBeastServer(ctx context.Context, cfg config, stderr io.Writer) (*beastsrv.Server, func(), int) {
+	if cfg.beastListenAddr == "" {
+		return nil, func() {}, 0
+	}
+
+	srv := beastsrv.NewServer(beastsrv.WithListenAddr(cfg.beastListenAddr))
+
+	// startResult carries the goroutine's final state. A buffered
+	// channel of capacity 1 lets the Start goroutine post once and
+	// move on without blocking on whoever reads — and lets the
+	// main flow distinguish "Start hasn't returned yet" (no
+	// receive ready) from "Start returned (with error or nil)"
+	// without sharing a mutable variable across goroutines.
+	startResult := make(chan error, 1)
+
+	go func() {
+		startResult <- srv.Start(ctx)
+	}()
+
+	// Block briefly until either the listener binds or Start
+	// returns an error. Poll-with-sleep is justified here because
+	// Start does not expose a "ready" signal and the alternative
+	// (synchronous bind here, async accept there) would
+	// re-implement half of Start in the caller.
+	deadline := time.After(beastServerBindTimeout)
+
+	for srv.Addr() == nil {
+		select {
+		case err := <-startResult:
+			// Start returned before the listener bound. Surface
+			// the error (always non-nil on the early-return
+			// path — a successful Start does not return until
+			// after ctx cancellation).
+			if err != nil {
+				_, _ = fmt.Fprintf(stderr, "demod1090: %v\n", err)
+			} else {
+				_, _ = fmt.Fprintln(stderr, "demod1090: beast-listen: Start returned nil before listener bound")
+			}
+
+			return nil, func() {}, 1
+		case <-deadline:
+			_, _ = fmt.Fprintln(stderr, "demod1090: beast-listen: timed out waiting for listener to bind")
+
+			return nil, func() {}, 1
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	_, _ = fmt.Fprintf(stderr, "demod1090: beast-listen serving on %s\n", srv.Addr())
+
+	shutdown := func() {
+		// Start observes ctx done and drains every client
+		// goroutine before returning. Receiving from
+		// startResult ensures we don't exit before that drain
+		// completes — keeping the binary's clean-shutdown
+		// guarantee honest.
+		<-startResult
+	}
+
+	return srv, shutdown, 0
+}
+
+// beastServerBindTimeout caps how long startBeastServer will wait
+// for the listener to bind. 2 s is generous — Listen typically
+// returns within microseconds on Linux — but allows for slow CI
+// runners and rare scheduling stalls.
+const beastServerBindTimeout = 2 * time.Second
+
+// framePublisher mirrors *beastsrv.Server.Publish so streamFrames
+// can fan frames to the TCP server without depending on the
+// concrete type — keeps the test injection ergonomic and the
+// streamFrames signature stable across hardware / replay / test
+// code paths.
+type framePublisher interface {
+	Publish(frame beast.Frame)
 }
 
 // streamFrames runs the read-demodulate-emit loop after the device
 // is open. Returns 0 on context cancellation, 0 on io.EOF (replay
 // file exhausted), and 1 on any other read error.
+//
+// publisher may be nil — when nil the per-frame publish step is
+// skipped, preserving the historical behaviour for hosts that do
+// not run the TCP fanout server.
 func streamFrames(
 	ctx context.Context, rcv sampleReader, process processFunc,
-	cfg config, stdout, stderr io.Writer,
+	cfg config, publisher framePublisher, stdout, stderr io.Writer,
 ) int {
 	iqBuf := make([]byte, readChunkSize)
 	encodeBuf := make([]byte, 0, beast.FramedSize(demod.LongFrameBytes))
@@ -532,7 +663,7 @@ func streamFrames(
 		// typically returns (n>0, io.EOF) in one call, and we
 		// want those samples demodulated.
 		if count > 0 {
-			encodeBuf = emitFrames(stdout, stderr, encodeBuf, process(iqBuf[:count]), cfg)
+			encodeBuf = emitFrames(stdout, stderr, encodeBuf, process(iqBuf[:count]), cfg, publisher)
 		}
 
 		if err != nil {
@@ -553,8 +684,20 @@ func streamFrames(
 // lines, or hex (the default). encodeBuf is reused across the
 // Beast path so each call can return the (possibly-grown) backing
 // slice for the next iteration.
-func emitFrames(stdout, stderr io.Writer, encodeBuf []byte, frames []demod.Frame, cfg config) []byte {
+//
+// publisher (when non-nil) receives a beast.Frame for every
+// demodulated frame, in addition to whatever stdout path is
+// configured. Publish runs FIRST so the network sink stays close
+// to wire-time even on slow stdout sinks (e.g. terminal scrolling).
+func emitFrames(
+	stdout, stderr io.Writer, encodeBuf []byte, frames []demod.Frame,
+	cfg config, publisher framePublisher,
+) []byte {
 	for _, frame := range frames {
+		if publisher != nil {
+			publisher.Publish(toBeastFrame(frame))
+		}
+
 		switch {
 		case cfg.beastOutput:
 			encodeBuf = encodeBeastFrame(encodeBuf[:0], frame, stderr)
@@ -574,6 +717,29 @@ func emitFrames(stdout, stderr io.Writer, encodeBuf []byte, frames []demod.Frame
 	}
 
 	return encodeBuf
+}
+
+// toBeastFrame translates a demod.Frame into the wire-ready
+// beast.Frame the TCP server fans out. The conversion mirrors
+// encodeBeastFrame's timestamp / RSSI arithmetic so a Beast-listen
+// consumer sees the same wire bytes a --beast stdout consumer
+// would, modulo escapes.
+func toBeastFrame(frame demod.Frame) beast.Frame {
+	const (
+		// 2.4 MS/s sample tick → 12 MHz Beast tick. Match
+		// encodeBeastFrame so both sinks agree byte-for-byte.
+		beastTickRatio uint64 = 5
+
+		// Top byte of demod.Frame.Mag → 8-bit RSSI proxy. See
+		// encodeBeastFrame's comment for the rationale.
+		signalShift = 8
+	)
+
+	return beast.Frame{
+		Bytes:       frame.Bytes,
+		Ticks12MHz:  uint64(frame.SampleTime) * beastTickRatio, //nolint:gosec // SampleTime is monotonic, non-negative.
+		SignalLevel: byte(frame.Mag >> signalShift),
+	}
 }
 
 // encodeBeastFrame appends the Beast-framed encoding of frame to
