@@ -58,58 +58,212 @@ const (
 // Comm-D ELM via the 2-bit DF24 escape).
 const dfLongFrameThreshold uint8 = 16
 
-// sampleOffsetForBit returns the relative sample index where bit
-// n's first half begins, anchored to whatever sample marks the
-// start of the data. Equivalent to floor(n * 2.4) but uses
-// integer arithmetic so the result stays exact for any bit count.
+// sampleOffsetForBit returns the index of the first sample whose
+// time falls inside bit n's 1 µs window — i.e. ceil(n × 2.4),
+// computed in integer form as ceil(12n / 5).
+//
+// The new max-of-half decoder iterates from this index up to the
+// last sample still inside the bit (computed inline as it walks),
+// so this is the natural anchor for synth helpers and any caller
+// that wants to know where a bit's data lands.
 func sampleOffsetForBit(bitIndex int) int {
-	return (bitIndex * bitSamplesNumerator) / bitSamplesDenominator
+	const ceilOffset = bitSamplesDenominator - 1
+
+	return (bitIndex*bitSamplesNumerator + ceilOffset) / bitSamplesDenominator
 }
 
-// MinSamplesForBits reports how many magnitude samples
-// DecodeBits needs to read to decode count bits. Useful for
-// callers preparing buffers or bounds-checking.
+// MinSamplesForBits reports how many magnitude samples DecodeBits
+// needs to read to decode count bits. The decoder reads every
+// sample whose time falls inside bit (count-1)'s window — last
+// index = (count × 12 - 1) / 5, length = that + 1.
 func MinSamplesForBits(count int) int {
 	if count <= 0 {
 		return 0
 	}
 
-	return sampleOffsetForBit(count-1) + 2
+	return (count*bitSamplesNumerator-1)/bitSamplesDenominator + 1
 }
 
-// DecodeBits decodes count Mode S PPM bits starting at the given
-// offset in mag. The bit at index n compares the magnitude of its
-// first-half sample (mag[offset+sampleOffsetForBit(n)]) against
-// its second-half sample (the next index): first > second is a 1,
-// otherwise a 0.
+// subSampleAlignmentCount is the number of sub-sample phases the
+// multi-phase decoder tries per preamble. At 2.4 MS/s the integer
+// preamble offset reported by the detector can land 0..1 sample
+// past the true preamble start; with dataStartSampleOffset = 20
+// this maps to a bit-zero shift in [-1, +4] ticks (1 tick = 1/12 µs).
+// Six phases (offset by phaseFloor below) cover every integer
+// shift in that range — narrower spacings hit the same integer
+// sample classification, so the decoder has nothing to gain from
+// finer steps.
+const subSampleAlignmentCount = 6
+
+// phaseFloor is the most negative phaseSubTicks value the decoder
+// tries. The multi-phase loop iterates phaseSubTicks from
+// phaseFloor up by 1 tick per phase. A negative floor is needed
+// because the integer preamble offset can land slightly BEFORE
+// the true bit-zero start when the preamble's sub-sample
+// alignment pushes the data window past the nominal sample 20.
+const phaseFloor = -1
+
+// DecodeBits decodes count Mode S PPM bits starting at offset.
+// Equivalent to DecodeBitsPhase with phase 0; kept for callers
+// that haven't been updated yet (synth tests, single-phase
+// integration paths).
+//
+// For each bit it scans every sample whose time falls inside that
+// bit's 1 µs window, partitions them into first-half / second-half
+// by sample-time vs the bit's midpoint at 0.5 µs, and compares the
+// strongest first-half magnitude against the strongest second-half
+// magnitude: first > second → bit "1", else bit "0".
 //
 // Output is packed MSB-first into bytes — bit 0 is the high bit
-// of byte 0, bit 7 is the low bit of byte 0, bit 8 is the high
-// bit of byte 1, and so on. This matches the wire format Mode S
-// frames use, so the result is directly usable as the input to
-// CRC-24 and DF parsing without bit-reordering.
+// of byte 0, bit 7 is the low bit, bit 8 is the high bit of byte
+// 1, and so on. This matches the wire format Mode S frames use,
+// so the result is directly usable as input to CRC-24 and DF
+// parsing without bit-reordering.
 //
-// The function does not bounds-check mag against the requested
-// bit count; callers should ensure len(mag)-offset is at least
-// MinSamplesForBits(count) before calling.
+// Callers must ensure len(mag)-offset ≥ MinSamplesForBits(count).
 func DecodeBits(mag []uint16, offset, count int) []byte {
+	return DecodeBitsPhase(mag, offset, count, 0)
+}
+
+// DecodeBitsPhase decodes count Mode S PPM bits starting at offset
+// using the given sub-sample phase. Phase 0 treats `offset` as the
+// exact bit-zero boundary; phases 1..4 shift the bit-start anchor
+// backward by 1..4 ticks to compensate for the integer offset
+// landing past the true boundary.
+//
+// At 2.4 MS/s the preamble detector reports an integer sample N
+// at which the four pulses best align; the true preamble start
+// can land anywhere in [N, N+1) sample units. Bit-zero starts
+// 8 µs past that, i.e. (N + 19.2) samples, which lands fractional.
+// Picking dataStartSampleOffset = 20 puts `offset` at +0.333 µs
+// past bit-zero in the ideal case, and up to +0.75 µs past in the
+// worst case — enough to flip every fifth bit's classification at
+// phase 0. Trying phases 0..4 covers every sub-sample alignment
+// the integer preamble offset can produce; the caller picks the
+// phase whose CRC residual is zero.
+//
+// Why integer arithmetic only: 1 µs = 12 ticks, sample period = 5
+// ticks, bit-half boundary = 6 ticks into the bit. The phase
+// shift is in those same 1/12-µs ticks, so the loop stays
+// branch-free with no float work in the hot path.
+func DecodeBitsPhase(mag []uint16, offset, count, phaseSubTicks int) []byte {
 	const bitsPerByteMask = BitsPerByte - 1
 
 	bytes := make([]byte, (count+bitsPerByteMask)/BitsPerByte)
+	decodeBitsPhaseInto(bytes, mag, offset, count, phaseSubTicks)
+
+	return bytes
+}
+
+// decodeBitsPhaseInto is the allocation-free core of DecodeBitsPhase.
+// The caller owns dst; it must have len ≥ ceil(count / BitsPerByte),
+// and bytes outside [0, ceil(count/8)) are left untouched. Every
+// byte that *is* written gets cleared before the bit loop so a
+// reused scratch buffer from a prior decode doesn't bleed in.
+//
+// This split lets tryDecodeFrame run the per-phase 8-bit DF probe
+// and the single full-frame decode against demodulator-owned
+// buffers instead of allocating one slice per phase.
+func decodeBitsPhaseInto(dst []byte, mag []uint16, offset, count, phaseSubTicks int) {
+	const bitsPerByteMask = BitsPerByte - 1
+
+	byteCount := (count + bitsPerByteMask) / BitsPerByte
+	clear(dst[:byteCount])
 
 	for bitIdx := range count {
-		sampleAt := offset + sampleOffsetForBit(bitIdx)
-		first := mag[sampleAt]
-		second := mag[sampleAt+1]
+		first, second := bitHalfMaxima(mag, offset, bitIdx, phaseSubTicks)
 
 		if first > second {
 			byteIdx := bitIdx / BitsPerByte
 			bitPosInByte := bitsPerByteMask - (bitIdx & bitsPerByteMask)
-			bytes[byteIdx] |= 1 << bitPosInByte
+			dst[byteIdx] |= 1 << bitPosInByte
+		}
+	}
+}
+
+// sampleTickStep is the sample period expressed in 1/12-µs ticks
+// (1 sample = 5 ticks at 2.4 MS/s). Pulled out as a single named
+// constant so the decoder, the synth helpers in tests, and any
+// future consumer all classify samples against bit midpoints from
+// the same source of truth — the original code redeclared it in
+// three places and that's exactly the kind of drift a CRC failure
+// is hardest to pin on.
+const sampleTickStep = bitSamplesDenominator
+
+// bitSampleSpan reports, for bit `bitIdx` decoded at sub-sample
+// phase `phaseSubTicks` (1/12-µs ticks), the three values that
+// classify magnitude samples into the bit's first / second half:
+//
+//   - firstSample: index of the earliest sample whose time is
+//     inside the bit's 1 µs window (relative to the decode offset).
+//   - lastSample: index of the latest such sample (inclusive).
+//   - midpointTicks: tick coordinate of the bit's mid-point;
+//     pass it (together with sampleIdx) to sampleInFirstHalf to
+//     classify a sample.
+//
+// Sample s's tick coordinate is s × sampleTickStep; bit n's window
+// is [n × 12 − phaseSubTicks, (n+1) × 12 − phaseSubTicks). Shared by
+// the production decoder (bitHalfMaxima) and the test synth helpers
+// — keeping the tick basis in one place ensures synthesised
+// waveforms match the decoder's classification.
+func bitSampleSpan(bitIdx, phaseSubTicks int) (int, int, int) {
+	const (
+		bitMidpointOffset = bitSamplesNumerator / 2 // 6 ticks
+		bitWidthTicks     = bitSamplesNumerator     // 12 ticks
+	)
+
+	bitStartTicks := bitIdx*bitWidthTicks - phaseSubTicks
+	bitEndTicks := bitStartTicks + bitWidthTicks
+	midpointTicks := bitStartTicks + bitMidpointOffset
+
+	// First sample whose time ≥ bit start: ceil(start / step). A
+	// negative start (phase shift can pull bit 0 into negative
+	// ticks) gets clamped to 0 — the sample at offset+0 is the
+	// earliest we can read.
+	firstSample := max((bitStartTicks+sampleTickStep-1)/sampleTickStep, 0)
+	// Last sample whose time < bit end: floor((end-1) / step).
+	lastSample := (bitEndTicks - 1) / sampleTickStep
+
+	return firstSample, lastSample, midpointTicks
+}
+
+// sampleInFirstHalf reports whether the sample at sampleIdx falls
+// in the bit's first half given its midpoint tick. The `<=` test
+// is load-bearing: every fifth bit lands a sample exactly at the
+// midpoint tick, and the Mode S pulse for a "1" bit spans 0.0..0.5
+// µs inclusive of its trailing edge — classifying that sample as
+// second-half scrambles every CRC. Tests synthesise waveforms
+// against the same classifier so the synth and the decoder cannot
+// drift apart.
+func sampleInFirstHalf(sampleIdx, midpointTicks int) bool {
+	return sampleIdx*sampleTickStep <= midpointTicks
+}
+
+// bitHalfMaxima returns the strongest magnitude in bit `bitIdx`'s
+// first half and second half, using `phaseSubTicks` to shift the
+// bit-start anchor by a fractional sub-sample amount (in 1/12-µs
+// ticks). At 2.4 MS/s a bit spans 2 or 3 samples; the partition is
+// decided by sampleInFirstHalf against the shifted bit midpoint.
+func bitHalfMaxima(mag []uint16, offset, bitIdx, phaseSubTicks int) (uint16, uint16) {
+	firstSampleIdx, lastSampleIdx, midpointTicks := bitSampleSpan(bitIdx, phaseSubTicks)
+
+	var firstMax, secondMax uint16
+
+	for sampleIdx := firstSampleIdx; sampleIdx <= lastSampleIdx; sampleIdx++ {
+		mval := mag[offset+sampleIdx]
+
+		if sampleInFirstHalf(sampleIdx, midpointTicks) {
+			if mval > firstMax {
+				firstMax = mval
+			}
+		} else {
+			if mval > secondMax {
+				secondMax = mval
+			}
 		}
 	}
 
-	return bytes
+	return firstMax, secondMax
 }
 
 // ExtractDF returns the 5-bit Downlink Format from the first byte

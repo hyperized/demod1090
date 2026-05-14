@@ -63,14 +63,20 @@ func synthFrame(message []byte, leadSilence, tailSilence int) []uint16 {
 	dataBase := preambleStart + dataStartSampleOffset
 
 	for bitIdx, bit := range bits {
-		off := dataBase + sampleOffsetForBit(bitIdx)
+		// Fill every sample whose time is inside bit's window
+		// with highMag (active half) or lowMag (inactive half) —
+		// matches the max-of-half decoder by modelling the real
+		// envelope, not just two anchor positions.
+		firstS, lastS, midpointTicks := bitSampleSpan(bitIdx, 0)
 
-		if bit == 1 {
-			mag[off+0] = highMag
-			mag[off+1] = lowMag
-		} else {
-			mag[off+0] = lowMag
-			mag[off+1] = highMag
+		for sampleIdx := firstS; sampleIdx <= lastS; sampleIdx++ {
+			active := (bit == 1) == sampleInFirstHalf(sampleIdx, midpointTicks)
+
+			if active {
+				mag[dataBase+sampleIdx] = highMag
+			} else {
+				mag[dataBase+sampleIdx] = lowMag
+			}
 		}
 	}
 
@@ -471,23 +477,24 @@ func TestLearnICAOOnlyExtendedSquitter(t *testing.T) {
 	}
 
 	demod := New(WithErrorCorrection())
-	demod.learnICAO(17, frame, CRC24(frame))
+	demod.learnICAO(17, frame)
 
 	if !demod.icaos.contains(wantICAO) {
 		t.Errorf("learnICAO did not cache AA %#x from clean DF 17 frame", wantICAO)
 	}
 
 	// Guard: learnICAO must be a no-op for non-ES DFs and short
-	// frames, even when residual happens to be zero.
+	// frames. Callers gate on residual==0; this function only checks
+	// DF and length.
 	demod2 := New(WithErrorCorrection())
-	demod2.learnICAO(11, frame, 0)
+	demod2.learnICAO(11, frame)
 
 	if demod2.icaos.len() != 0 {
 		t.Error("learnICAO populated cache for DF 11; want no-op")
 	}
 
 	demod3 := New(WithErrorCorrection())
-	demod3.learnICAO(17, frame[:7], 0)
+	demod3.learnICAO(17, frame[:7])
 
 	if demod3.icaos.len() != 0 {
 		t.Error("learnICAO populated cache for short frame; want no-op")

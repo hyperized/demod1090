@@ -2,14 +2,15 @@ package demod
 
 import "time"
 
-// dataStartSampleOffset is the relative sample index where the
-// first data bit's first half lands inside a chunk that starts
-// with a preamble. preamble = 8 µs = 19.2 samples at 2.4 MS/s; we
-// take floor(8 * 12 / 5) = 19 to keep all arithmetic integer.
-// Equivalent to sampleOffsetForBit(8) — the eighth-bit position
-// in our continuous bit numbering, where bits 0..7 of the
-// preamble give way to bits 0+ of the data.
-const dataStartSampleOffset = 19
+// dataStartSampleOffset is the sample index, relative to the
+// detected preamble start, where the first data bit's window
+// begins. The 8 µs preamble covers 19.2 samples at 2.4 MS/s; we
+// round up to 20 (ceil(96 / 5) in tick arithmetic — 96 = 8 µs × 12
+// ticks/µs, 5 ticks/sample) so the integer offset never lands
+// before the true bit-zero boundary. The multi-phase decoder
+// compensates for the residual fractional drift by trying every
+// sub-sample alignment in turn.
+const dataStartSampleOffset = 20
 
 // Frame holds one demodulated Mode S downlink frame plus the
 // metadata an upstream consumer (a Beast emitter, a frame
@@ -79,30 +80,44 @@ func WithSampleRate(hz uint32) Option {
 }
 
 // WithPermissivePreamble switches the preamble detector from the
-// strict default to a shape-aware variant: instead of the strict
+// strict default to a zone-aware variant: instead of the strict
 // "every pulse sample brighter than every gap sample" all-pairs
-// veto, each pulse position must outshine its directly adjacent
-// gap positions, and a 2× average-ratio floor rejects flat
-// noise. More frames make it past the front-end gate, raising
-// the candidate count single-bit error correction can act on.
-// Pair with WithErrorCorrection — naked permissive detection
-// admits more random-CRC candidates that are only useful when
-// downstream filters reject them.
+// veto, the detector takes MAX(adjacent samples) over each pulse's
+// plausible range and asserts every pulse's zone-max strictly beats
+// every gap zone's max by the configured ratio (zonePreambleRatio,
+// currently 3×). The zone span absorbs sub-sample drift so a
+// preamble whose true start lands between two integer sample
+// indices still passes — strict misses those because every pulse
+// has to align with a single nominal index.
+//
+// Pair with WithErrorCorrection: naked permissive detection admits
+// more candidates with random CRCs that only become useful once
+// the correction path can either recover or reject them.
 func WithPermissivePreamble() Option {
 	return func(d *Demodulator) { d.permissivePreamble = true }
 }
 
 // WithErrorCorrection enables single-bit Mode S error correction
-// inside Process. When a decoded frame has a non-zero CRC residual
-// and a DF whose address-parity overlay we can resolve (DF 11
-// unsolicited → zero), the demod runs CorrectSingleBitError; on
-// success the frame's Bytes are replaced with the corrected
-// version, CRC is cleared, and Errors is bumped to 1.
+// inside Process. When a decoded frame has a non-zero CRC residual,
+// the demod runs the syndrome-table lookup from CorrectSingleBitError
+// to attempt recovery. On success the frame's Bytes are replaced
+// with the corrected version, CRC is recomputed, and Errors is
+// bumped to 1.
 //
-// Default is off — current behaviour is preserved unless a caller
-// opts in. DF 17/18 and other DFs whose overlay is the addressed
-// aircraft's ICAO need an ICAO cache before correction can run;
-// that lands in a follow-up iteration.
+// Coverage by DF:
+//
+//   - DF 11 unsolicited (zero overlay) and DF 17 / DF 18 (plain CRC):
+//     recovered directly via the syndrome table.
+//   - DF 0/4/5/16/20/21 (address-overlay DFs whose CRC residual
+//     equals the addressed aircraft's ICAO): recovered when the
+//     candidate ICAO produced by every single-bit flip is present
+//     in the per-Demodulator ICAO cache. The cache is populated
+//     opportunistically from clean DF 17 / DF 18 frames (FIFO,
+//     capped — see icaoCacheCapacity for the limit).
+//
+// Default is off: a frame decoder behind a Demodulator without this
+// option observes only frames that arrived with a clean CRC, so
+// existing pipelines keep their previous false-positive rate.
 func WithErrorCorrection() Option {
 	return func(d *Demodulator) { d.errorCorrection = true }
 }
@@ -114,11 +129,16 @@ func WithErrorCorrection() Option {
 // magBuf is reused across Process calls to avoid per-call
 // allocation; a long-running session ends up with a buffer
 // roughly the size of the largest IQ chunk it ever sees.
+// frameBuf is a scratch buffer the multi-phase decoder writes
+// into per phase — sized for a long frame so short frames also
+// fit, and never escapes Process (callers receive a freshly
+// allocated copy in Frame.Bytes).
 type Demodulator struct {
 	sampleRateHz  uint32
 	sampleCounter int64
 
-	magBuf []uint16
+	magBuf   []uint16
+	frameBuf [LongFrameBytes]byte
 
 	errorCorrection    bool
 	permissivePreamble bool
@@ -211,12 +231,21 @@ func (d *Demodulator) magnitudeChunk(samples []byte) []uint16 {
 
 // tryDecodeFrame turns a preamble candidate into a Frame, or
 // returns ok=false when the chunk doesn't carry enough samples
-// to recover the data. The decision sequence:
+// to recover the data.
 //
-//  1. Decode 8 data bits to get DF, then derive frame length.
-//  2. Bounds-check that the chunk holds the full frame.
-//  3. Decode the full frame; compute CRC and peak preamble
-//     magnitude for diagnostics.
+// At 2.4 MS/s the preamble detector returns an integer sample
+// index but the true preamble start can land anywhere in that
+// sample's [0, 1) sub-sample window — a 0..5-tick fractional
+// misalignment that flips every fifth bit's first/second-half
+// partition. To recover, we try all subSampleAlignmentCount phases
+// per preamble and prefer the one whose CRC residual is zero;
+// when no phase decodes cleanly (every Mode S frame whose CRC has
+// the addressed-aircraft ICAO overlay falls in this bucket), we
+// fall back to phase 0 as a best-effort default.
+//
+// The phase loop is allocation-free: per-phase work reuses
+// d.frameBuf. Only the chosen result allocates a fresh Bytes slice
+// for the returned Frame.
 func (d *Demodulator) tryDecodeFrame(mag []uint16, preambleOffset int, chunkStart int64, wall time.Time) (Frame, bool) {
 	dataStart := preambleOffset + dataStartSampleOffset
 
@@ -224,54 +253,125 @@ func (d *Demodulator) tryDecodeFrame(mag []uint16, preambleOffset int, chunkStar
 		return Frame{}, false
 	}
 
-	format := ExtractDF(DecodeBits(mag, dataStart, BitsPerByte)[0])
-	frameBytes := FrameBytesFromDF(format)
-	frameBits := frameBytes * BitsPerByte
+	// Phase-independent: compute once before the loop. Peak magnitude
+	// is a function of the preamble window alone; SampleTime is a
+	// function of preambleOffset and the chunk's base counter.
+	peakMag := peakPreambleMag(mag, preambleOffset)
+	sampleTime := chunkStart + int64(preambleOffset)
 
-	if dataStart+MinSamplesForBits(frameBits) > len(mag) {
-		return Frame{}, false
-	}
+	// Fall back to phaseSubTicks = 0 — the historical decode path
+	// — when no phase produces a clean CRC. Phase 0 is what every
+	// existing test fixture targets (synth data is generated with
+	// no sub-sample shift), and it preserves the input that
+	// single-bit error correction was tuned against. Real signals
+	// land at a random sub-sample phase, but if their CRC is
+	// already non-zero we have no oracle to tell us which phase is
+	// "real" anyway — picking 0 keeps behaviour predictable.
+	const fallbackPhaseSubTicks = 0
 
-	bytes := DecodeBits(mag, dataStart, frameBits)
-	residual := CRC24(bytes)
+	var (
+		fallback   Frame
+		fallbackOK bool
+		dfProbe    [1]byte
+	)
 
-	d.learnICAO(format, bytes, residual)
+	for step := range subSampleAlignmentCount {
+		phaseSubTicks := phaseFloor + step
 
-	var errors uint8
+		decodeBitsPhaseInto(dfProbe[:], mag, dataStart, BitsPerByte, phaseSubTicks)
 
-	if d.errorCorrection {
-		if corrected, ok := d.tryCorrectByDF(format, bytes, residual); ok {
-			bytes = corrected
-			residual = CRC24(bytes)
-			errors = 1
+		format := ExtractDF(dfProbe[0])
+		frameBytes := FrameBytesFromDF(format)
+		frameBits := frameBytes * BitsPerByte
+
+		if dataStart+MinSamplesForBits(frameBits) > len(mag) {
+			continue
+		}
+
+		scratch := d.frameBuf[:frameBytes]
+		decodeBitsPhaseInto(scratch, mag, dataStart, frameBits, phaseSubTicks)
+
+		residual := CRC24(scratch)
+
+		if residual == 0 {
+			frame := newFrame(scratch, peakMag, sampleTime, wall, format, residual)
+			d.learnICAO(format, frame.Bytes)
+
+			return d.applyCorrection(frame), true
+		}
+
+		if phaseSubTicks == fallbackPhaseSubTicks {
+			fallback = newFrame(scratch, peakMag, sampleTime, wall, format, residual)
+			fallbackOK = true
 		}
 	}
 
+	if !fallbackOK {
+		return Frame{}, false
+	}
+
+	return d.applyCorrection(fallback), true
+}
+
+// newFrame copies the scratch bytes into a freshly-allocated slice
+// and packs the frame metadata. The copy is the only allocation
+// per accepted frame; the caller can retain Bytes safely across
+// subsequent Process calls.
+func newFrame(
+	scratch []byte,
+	peakMag uint16,
+	sampleTime int64,
+	wall time.Time,
+	downlinkFormat uint8,
+	residual uint32,
+) Frame {
+	bytes := make([]byte, len(scratch))
+	copy(bytes, scratch)
+
 	return Frame{
 		Bytes:      bytes,
-		Mag:        peakPreambleMag(mag, preambleOffset),
-		SampleTime: chunkStart + int64(preambleOffset),
+		Mag:        peakMag,
+		SampleTime: sampleTime,
 		WallTime:   wall,
-		DF:         format,
+		DF:         downlinkFormat,
 		CRC:        residual,
-		Errors:     errors,
-	}, true
+	}
+}
+
+// applyCorrection runs single-bit error correction on a frame when
+// the demodulator was built with WithErrorCorrection. The bytes,
+// CRC, and Errors fields are updated in place when correction
+// succeeds; the frame is returned unchanged otherwise.
+func (d *Demodulator) applyCorrection(frame Frame) Frame {
+	if !d.errorCorrection {
+		return frame
+	}
+
+	corrected, ok := d.tryCorrectByDF(frame.DF, frame.Bytes, frame.CRC)
+	if !ok {
+		return frame
+	}
+
+	frame.Bytes = corrected
+	frame.CRC = CRC24(corrected)
+	frame.Errors = 1
+
+	return frame
 }
 
 // learnICAO opportunistically populates the cache. For DF 17 / 18
 // the AA (announced-address) field in bytes 1-3 *is* the
 // broadcasting aircraft's ICAO. Extended squitter uses plain CRC
-// (no address-parity overlay), so a clean frame has residual == 0;
-// when the CRC checks out the AA field is trustworthy and we
-// admit it to the cache.
-func (d *Demodulator) learnICAO(df uint8, bytes []byte, residual uint32) {
+// (no address-parity overlay), so a clean frame has the AA field
+// trustworthy and we admit it to the cache. Callers must invoke
+// this only on the clean-CRC path; the function does not re-check
+// the residual.
+func (d *Demodulator) learnICAO(df uint8, bytes []byte) {
 	if !isExtendedSquitterDF(df) || len(bytes) != LongFrameBytes {
 		return
 	}
 
-	if residual == 0 {
-		d.icaos.add(extractAA(bytes))
-	}
+	d.icaos.add(extractAA(bytes))
 }
 
 // tryCorrectByDF dispatches to per-DF correction strategies:

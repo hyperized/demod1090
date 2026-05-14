@@ -6,9 +6,15 @@ import (
 )
 
 // synthBits emits a magnitude buffer that DecodeBits will resolve
-// to the requested bit pattern. Each '1' bit places synthHighVal
-// in the first half-sample slot and synthLowVal in the second;
-// '0' bits reverse it.
+// to the requested bit pattern. For each bit it fills *every*
+// sample inside the bit's window with synthHighVal (in the active
+// half) or synthLowVal (in the inactive half) — modelling the
+// real Mode S envelope rather than just two anchor positions.
+//
+// The decoder iterates over every sample in each bit's window and
+// takes the max of each half, so a sparse two-anchor synth would
+// leave most samples at zero and bias the max toward whichever
+// anchor sat in which half — different behaviour from real signal.
 const (
 	synthHighVal uint16 = 30_000
 	synthLowVal  uint16 = 1_000
@@ -18,13 +24,16 @@ func synthBits(bits []byte) []uint16 {
 	buf := make([]uint16, MinSamplesForBits(len(bits)))
 
 	for idx, val := range bits {
-		off := sampleOffsetForBit(idx)
-		if val == 1 {
-			buf[off] = synthHighVal
-			buf[off+1] = synthLowVal
-		} else {
-			buf[off] = synthLowVal
-			buf[off+1] = synthHighVal
+		firstS, lastS, midpointTicks := bitSampleSpan(idx, 0)
+
+		for sampleIdx := firstS; sampleIdx <= lastS; sampleIdx++ {
+			active := (val == 1) == sampleInFirstHalf(sampleIdx, midpointTicks)
+
+			if active {
+				buf[sampleIdx] = synthHighVal
+			} else {
+				buf[sampleIdx] = synthLowVal
+			}
 		}
 	}
 
@@ -34,8 +43,10 @@ func synthBits(bits []byte) []uint16 {
 func TestSampleOffsetForBitMatchesIntegerRatio(t *testing.T) {
 	t.Parallel()
 
-	// Hand-traced values: floor(n * 2.4) for n = 0..10.
-	wants := []int{0, 2, 4, 7, 9, 12, 14, 16, 19, 21, 24}
+	// ceil(n × 2.4) for n = 0..10 — the index of the first sample
+	// whose time falls inside bit n's window. Used by the
+	// max-of-half decoder as its iterator's lower bound.
+	wants := []int{0, 3, 5, 8, 10, 12, 15, 17, 20, 22, 24}
 
 	for idx, want := range wants {
 		if got := sampleOffsetForBit(idx); got != want {
@@ -47,15 +58,26 @@ func TestSampleOffsetForBitMatchesIntegerRatio(t *testing.T) {
 func TestMinSamplesForBitsBoundary(t *testing.T) {
 	t.Parallel()
 
+	// New decoder reads every sample whose time is inside bit
+	// (count-1)'s window. Last index = (count*12 - 1) / 5,
+	// length = that + 1.
+	wantFor := func(count int) int {
+		if count <= 0 {
+			return 0
+		}
+
+		return (count*12-1)/5 + 1
+	}
+
 	tests := []struct {
 		bits int
 		want int
 	}{
 		{0, 0},
-		{1, 2},                         // bit 0 needs samples [0, 1]
-		{8, sampleOffsetForBit(7) + 2}, // 16 + 2 = 18
-		{BitsShortFrame, sampleOffsetForBit(BitsShortFrame-1) + 2},
-		{BitsLongFrame, sampleOffsetForBit(BitsLongFrame-1) + 2},
+		{1, wantFor(1)}, // 3 — samples [0, 1, 2]
+		{8, wantFor(8)}, // 20 — samples [0..19]
+		{BitsShortFrame, wantFor(BitsShortFrame)},
+		{BitsLongFrame, wantFor(BitsLongFrame)},
 	}
 
 	for _, tc := range tests {
@@ -184,4 +206,69 @@ func TestFrameBytesFromDFShortVsLong(t *testing.T) {
 			t.Errorf("FrameBytesFromDF(%d) = %d, want %d", tc.df, got, tc.want)
 		}
 	}
+}
+
+// FuzzDecodeBitsPhase pushes arbitrary magnitude buffers, sample
+// offsets, bit counts, and sub-sample phase shifts through the
+// PPM decoder. The invariants checked: no panic, no out-of-bounds
+// indexing, and the returned slice length matches ceil(count / 8).
+// The decoder is purely a magnitude classifier — the *values* of
+// the output bits depend on the input pattern — but its shape and
+// safety guarantees must hold for every input the fuzzer can build.
+//
+// Phase is constrained to the production window
+// [phaseFloor, phaseFloor + subSampleAlignmentCount - 1]; that's the
+// range tryDecodeFrame actually drives the decoder with, and
+// MinSamplesForBits is sized for phase=0. A more negative phase
+// shifts the last-sample bound past the documented buffer floor,
+// which the caller is responsible for handling — not the decoder.
+func FuzzDecodeBitsPhase(f *testing.F) {
+	// Seed with the shapes Process actually emits: 8-bit DF probes
+	// and full-length frames at each supported phase.
+	f.Add(make([]byte, MinSamplesForBits(BitsPerByte)*2), 0, BitsPerByte, 0)
+	f.Add(make([]byte, MinSamplesForBits(BitsShortFrame)*2), 0, BitsShortFrame, -1)
+	f.Add(make([]byte, MinSamplesForBits(BitsLongFrame)*2), 0, BitsLongFrame, 4)
+
+	const maxCount = BitsLongFrame
+
+	f.Fuzz(func(t *testing.T, magBytes []byte, offset, count, phase int) {
+		// The decoder takes []uint16; reinterpret the fuzzed bytes
+		// into a magnitude slice (truncating any odd trailing byte).
+		mag := make([]uint16, len(magBytes)/2)
+		for idx := range mag {
+			mag[idx] = uint16(magBytes[2*idx])<<8 | uint16(magBytes[2*idx+1])
+		}
+
+		// Constrain the search space to the contract DecodeBitsPhase
+		// documents: caller-guaranteed bounds, sensible counts, and
+		// the phase window the demodulator actually drives.
+		if count <= 0 || count > maxCount {
+			return
+		}
+
+		if offset < 0 {
+			return
+		}
+
+		if phase < phaseFloor || phase >= phaseFloor+subSampleAlignmentCount {
+			return
+		}
+
+		// A positive phase pulls the last-sample bound past the
+		// phase-0 buffer floor; oversize by one sample so any
+		// in-range phase still indexes in-bounds.
+		needed := MinSamplesForBits(count) + 1
+		if offset+needed > len(mag) {
+			return
+		}
+
+		got := DecodeBitsPhase(mag, offset, count, phase)
+
+		const bitsPerByteMask = BitsPerByte - 1
+
+		wantLen := (count + bitsPerByteMask) / BitsPerByte
+		if len(got) != wantLen {
+			t.Fatalf("DecodeBitsPhase len = %d, want %d (count=%d)", len(got), wantLen, count)
+		}
+	})
 }

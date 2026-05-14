@@ -129,56 +129,61 @@ func TestFindPreamblesPermissiveAcceptsCleanPreamble(t *testing.T) {
 	}
 }
 
-// TestFindPreamblesPermissiveRejectsAdjacentGapSpike checks that
-// the shape check vetoes a noise spike in a gap sample directly
-// adjacent to a pulse — that geometry is indistinguishable from
-// the pulse edge being smeared, which is exactly the case
-// shape-awareness exists to catch. A simple "drop the all-pairs
-// veto" matcher would have accepted this on average ratio alone.
-func TestFindPreamblesPermissiveRejectsAdjacentGapSpike(t *testing.T) {
+// TestFindPreamblesPermissiveAcceptsAdjacentGapSpike checks that
+// the zone detector tolerates a noise spike at a gap sample the
+// detector does not include in any zone (sample 2 sits between
+// pulse 1 and pulse 2 zones; pulse-energy bleed from a real pulse
+// edge can deposit energy there without the surrounding gap zones
+// caring). The zone formulation deliberately ignores these
+// boundary samples — the OLD shape detector vetoed them because
+// it conflated "spike near pulse" with "no preamble"; on real
+// 2.4 MS/s captures that veto removed too many true preambles.
+func TestFindPreamblesPermissiveAcceptsAdjacentGapSpike(t *testing.T) {
 	t.Parallel()
 
 	mag := makePreambleWindow(40_000, 1_000)
-	mag[2] = 50_000 // gap-adjacent-to-pulse-1 sample exceeds the pulse
+	mag[2] = 50_000 // gap-adjacent-to-pulse-1 sample; not in any zone
 
-	if hits := FindPreamblesPermissive(mag); len(hits) != 0 {
-		t.Errorf("permissive hits = %v, want empty (adjacent gap spike must veto shape)", hits)
+	if hits := FindPreamblesPermissive(mag); len(hits) != 1 || hits[0] != 0 {
+		t.Errorf("permissive hits = %v, want [0] (boundary spike is not a zone disqualifier)", hits)
 	}
 }
 
 // TestFindPreamblesPermissiveRejectsDimmedPulse exercises the
-// other half of the shape contract: each pulse must outshine its
-// own adjacent gaps. Dimming a single pulse (here pulse 2 at
-// idx 3) below its neighbours fails the shape check even though
-// the average ratio is still well above the floor.
+// zone detector's per-pulse minimum: each pulse zone must beat the
+// loudest gap-zone sample by zonePreambleRatio. Dimming a whole
+// pulse zone (samples 3 AND 4 — pulse 2 sits in either, depending
+// on sub-sample alignment) fails the floor.
 func TestFindPreamblesPermissiveRejectsDimmedPulse(t *testing.T) {
 	t.Parallel()
 
 	mag := makePreambleWindow(40_000, 1_000)
-	mag[3] = 500 // pulse 2 dimmed below its adjacent gaps (idx 2 and 4)
+	mag[3] = 500 // pulse 2's nominal sample dimmed
+	mag[4] = 500 // pulse 2's drift sample also dimmed → zone min is 500
 
 	if hits := FindPreamblesPermissive(mag); len(hits) != 0 {
-		t.Errorf("permissive hits = %v, want empty (dimmed pulse must veto shape)", hits)
+		t.Errorf("permissive hits = %v, want empty (dimmed pulse zone must fail floor)", hits)
 	}
 }
 
-func TestFindPreamblesPermissiveAcceptsOverlappingPopulations(t *testing.T) {
+// TestFindPreamblesPermissiveRejectsLoudGapZone checks that the
+// zone detector rejects windows where a gap-zone sample exceeds
+// any pulse-zone sample. With the spike inside the inter-pulse
+// gap zone (samples 5..7), maxGap = 50 000 dwarfs the 40 000
+// pulses, so the min-pulse > 3 × max-gap floor cannot hold.
+// Strict already vetoes the same window via its all-pairs check.
+func TestFindPreamblesPermissiveRejectsLoudGapZone(t *testing.T) {
 	t.Parallel()
 
-	// A single noisy gap sample louder than the dimmest pulse —
-	// the kind of degradation that comes with a single-bit data
-	// error downstream. Strict's minHigh > maxLow check vetoes;
-	// permissive accepts because the average ratio is still
-	// strong.
 	mag := makePreambleWindow(40_000, 1_000)
-	mag[5] = 50_000
+	mag[5] = 50_000 // gap-zone sample louder than every pulse-zone sample
 
 	if hits := FindPreambles(mag); len(hits) != 0 {
-		t.Errorf("strict hits = %v, want empty (population overlap vetoes)", hits)
+		t.Errorf("strict hits = %v, want empty (loud gap vetoes)", hits)
 	}
 
-	if hits := FindPreamblesPermissive(mag); len(hits) != 1 || hits[0] != 0 {
-		t.Errorf("permissive hits = %v, want [0]", hits)
+	if hits := FindPreamblesPermissive(mag); len(hits) != 0 {
+		t.Errorf("permissive hits = %v, want empty (loud gap zone fails floor)", hits)
 	}
 }
 
