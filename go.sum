@@ -1,6 +1,2 @@
-github.com/hyperized/modes v0.1.0 h1:YOpThL3j1rHVl8ggc3DfH57UXsKanHsC0a04jLpcIsM=
-github.com/hyperized/modes v0.1.0/go.mod h1:91Mi9u5mxZE4QmQTzN6ln29iiUmK9LgrpOGD0XjFKJQ=
-github.com/hyperized/rtl2832u v0.1.3 h1:fGONq/J6SLtGtnAs8Rh5nij1S585zx0i3bDVdf9zUmQ=
-github.com/hyperized/rtl2832u v0.1.3/go.mod h1:wvIMZIU2j/GmxjWFlbFaiklLYV/Dg+umi9oiPu+6WMs=
 golang.org/x/sys v0.43.0 h1:Rlag2XtaFTxp19wS8MXlJwTvoh8ArU6ezoyFsMyCTNI=
 golang.org/x/sys v0.43.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=

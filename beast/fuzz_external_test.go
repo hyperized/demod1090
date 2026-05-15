@@ -8,6 +8,75 @@ import (
 	"github.com/hyperized/demod1090/beast"
 )
 
+// FuzzReaderDecodeRoundTrip drives an arbitrary payload /
+// timestamp / signal through Encode → NewReader.Frame and
+// asserts every field round-trips. Catches escape / unescape
+// asymmetries.
+func FuzzReaderDecodeRoundTrip(f *testing.F) {
+	f.Add([]byte{0, 1, 2, 3, 4, 5, 6}, uint64(0), byte(0))
+	f.Add(bytes.Repeat([]byte{0x1a}, 7), uint64(0x1a1a1a1a1a1a), byte(0x1a))
+	f.Add(bytes.Repeat([]byte{0xff}, 14), uint64(0xFFFFFFFFFFFF), byte(0xFF))
+
+	f.Fuzz(func(t *testing.T, payload []byte, ticks uint64, signal byte) {
+		if len(payload) != 7 && len(payload) != 14 {
+			return
+		}
+
+		encoded, err := beast.Encode(nil, payload, ticks, signal)
+		if err != nil {
+			t.Fatalf("Encode err = %v", err)
+		}
+
+		got, err := beast.NewReader(bytes.NewReader(encoded)).Frame()
+		if err != nil {
+			t.Fatalf("Frame err = %v", err)
+		}
+
+		if !bytes.Equal(got.Bytes, payload) {
+			t.Fatalf("Bytes round-trip: got %x, want %x", got.Bytes, payload)
+		}
+
+		// Ticks transport drops the top 16 bits — only the low 48
+		// are on the wire.
+		const ticksMask = (uint64(1) << 48) - 1
+		if got.Ticks12MHz != ticks&ticksMask {
+			t.Fatalf("Ticks round-trip: got %x, want %x", got.Ticks12MHz, ticks&ticksMask)
+		}
+
+		if got.SignalLevel != signal {
+			t.Fatalf("Signal round-trip: got %#x, want %#x", got.SignalLevel, signal)
+		}
+	})
+}
+
+// FuzzReaderArbitraryBytes feeds completely random input to the
+// Reader and asserts it never panics and any returned Frame has
+// a 7- or 14-byte payload. Catches state-machine regressions on
+// malformed streams.
+func FuzzReaderArbitraryBytes(f *testing.F) {
+	f.Add([]byte{})
+	f.Add([]byte{0x1a})
+	f.Add([]byte{0x1a, 0x32})
+	f.Add(bytes.Repeat([]byte{0x1a}, 64))
+
+	f.Fuzz(func(t *testing.T, input []byte) {
+		reader := beast.NewReader(bytes.NewReader(input))
+
+		// Cap iterations to avoid pathological inputs spinning
+		// forever inside the resync loop.
+		for range 64 {
+			frame, err := reader.Frame()
+			if err != nil {
+				return
+			}
+
+			if len(frame.Bytes) != 7 && len(frame.Bytes) != 14 {
+				t.Fatalf("returned Frame with len=%d, want 7 or 14", len(frame.Bytes))
+			}
+		}
+	})
+}
+
 // FuzzEncodeRoundTrip exercises the encoder against arbitrary
 // payloads and timestamps. It can't round-trip via a decoder
 // (the package only encodes today), but it can assert structural
