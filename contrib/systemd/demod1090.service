@@ -1,0 +1,49 @@
+# Sample systemd unit for demod1090's BEAST-over-TCP server.
+#
+# Deployment-specific values you will likely change:
+#   - User / Group         — pick whichever account owns the binary
+#                            and has /dev/bus/usb access (plugdev or
+#                            an explicit udev rule).
+#   - WorkingDirectory     — match wherever the binary lives.
+#   - ExecStart            — adjust the listen port and decoder flags
+#                            to taste. The defaults below match the
+#                            common "send everything to clients" setup.
+#
+# Install:
+#   sudo install -m 0644 demod1090.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now demod1090.service
+
+[Unit]
+Description=demod1090 BEAST-over-TCP server
+Documentation=https://github.com/hyperized/demod1090
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu
+ExecStart=/home/ubuntu/demod1090 --beast-listen :30005 --permissive-preamble --error-correction
+Restart=on-failure
+RestartSec=2s
+
+# Hardening — kept modest because demod1090 needs raw USB access via
+# /dev/bus/usb/* and a TCP listen socket. Anything stricter
+# (PrivateDevices, RestrictAddressFamilies without AF_NETLINK) has
+# tripped the rtl2832u USBDEVFS_DISCONNECT_CLAIM path in the past, so
+# widen deliberately rather than casually.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target
