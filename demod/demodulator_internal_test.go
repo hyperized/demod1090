@@ -691,3 +691,78 @@ func TestProcessReusesMagBuffer(t *testing.T) {
 		t.Error("magBuf reallocated on equal-sized chunk; hot path is allocating")
 	}
 }
+
+func TestSetPermissivePreambleRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	demod := New()
+
+	if demod.PermissivePreamble() {
+		t.Error("default permissive-preamble should be false")
+	}
+
+	demod.SetPermissivePreamble(true)
+
+	if !demod.PermissivePreamble() {
+		t.Error("PermissivePreamble after Set(true) returned false")
+	}
+
+	demod.SetPermissivePreamble(false)
+
+	if demod.PermissivePreamble() {
+		t.Error("PermissivePreamble after Set(false) still true")
+	}
+}
+
+func TestSetErrorCorrectionRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	demod := New()
+
+	if demod.ErrorCorrection() {
+		t.Error("default error-correction should be false")
+	}
+
+	demod.SetErrorCorrection(true)
+
+	if !demod.ErrorCorrection() {
+		t.Error("ErrorCorrection after Set(true) returned false")
+	}
+
+	demod.SetErrorCorrection(false)
+
+	if demod.ErrorCorrection() {
+		t.Error("ErrorCorrection after Set(false) still true")
+	}
+}
+
+func TestPreambleCandidatesAccumulates(t *testing.T) {
+	t.Parallel()
+
+	demod := New()
+
+	if got := demod.PreambleCandidates(); got != 0 {
+		t.Errorf("fresh demod preamble candidates = %d, want 0", got)
+	}
+
+	// Empty chunk: no preambles possible, counter must stay at 0.
+	demod.Process(nil)
+
+	if got := demod.PreambleCandidates(); got != 0 {
+		t.Errorf("after empty Process: candidates = %d, want 0", got)
+	}
+
+	// A real preamble can only be exercised through the synthesised
+	// IQ helpers other tests use; here we just assert the counter
+	// is monotone non-decreasing and that the accessor returns the
+	// underlying atomic without surprises.
+	chunk := make([]byte, 2048)
+	demod.Process(chunk)
+
+	before := demod.PreambleCandidates()
+	demod.Process(chunk)
+
+	if demod.PreambleCandidates() < before {
+		t.Errorf("PreambleCandidates went backwards: %d → %d", before, demod.PreambleCandidates())
+	}
+}

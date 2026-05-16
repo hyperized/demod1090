@@ -1,6 +1,9 @@
 package demod
 
-import "time"
+import (
+	"sync/atomic"
+	"time"
+)
 
 // dataStartSampleOffset is the sample index, relative to the
 // detected preamble start, where the first data bit's window
@@ -94,7 +97,7 @@ func WithSampleRate(hz uint32) Option {
 // more candidates with random CRCs that only become useful once
 // the correction path can either recover or reject them.
 func WithPermissivePreamble() Option {
-	return func(d *Demodulator) { d.permissivePreamble = true }
+	return func(d *Demodulator) { d.permissivePreamble.Store(true) }
 }
 
 // WithErrorCorrection enables single-bit Mode S error correction
@@ -119,12 +122,65 @@ func WithPermissivePreamble() Option {
 // option observes only frames that arrived with a clean CRC, so
 // existing pipelines keep their previous false-positive rate.
 func WithErrorCorrection() Option {
-	return func(d *Demodulator) { d.errorCorrection = true }
+	return func(d *Demodulator) { d.errorCorrection.Store(true) }
+}
+
+// SetPermissivePreamble flips the permissive-preamble toggle at
+// runtime. Safe to call from any goroutine concurrently with
+// Process — the underlying field is atomic. Useful for TUIs that
+// want to A/B the detector against the same incoming signal.
+func (d *Demodulator) SetPermissivePreamble(enable bool) {
+	d.permissivePreamble.Store(enable)
+}
+
+// PermissivePreamble reports the current state of the toggle.
+// Reads are atomic; safe to call from any goroutine.
+func (d *Demodulator) PermissivePreamble() bool {
+	return d.permissivePreamble.Load()
+}
+
+// SetErrorCorrection flips the single-bit error-correction
+// toggle at runtime. Same atomic-safe pattern as
+// SetPermissivePreamble.
+func (d *Demodulator) SetErrorCorrection(enable bool) {
+	d.errorCorrection.Store(enable)
+}
+
+// ErrorCorrection reports the current state of the toggle.
+// Reads are atomic.
+func (d *Demodulator) ErrorCorrection() bool {
+	return d.errorCorrection.Load()
+}
+
+// PreambleCandidates returns the cumulative count of preamble
+// candidates the detector has emitted since the Demodulator was
+// constructed. Each candidate is a position where the strict or
+// permissive detector accepted the preamble shape — *before* the
+// data-decoding stage runs (some candidates are subsequently
+// dropped because the chunk doesn't carry enough samples for the
+// data bits, or because every phase failed to decode cleanly).
+//
+// The ratio of frames-returned to PreambleCandidates is the
+// detector's downstream yield — the main lever a TUI surfaces
+// when the operator A/Bs --permissive-preamble.
+//
+// Atomic read; safe from any goroutine.
+func (d *Demodulator) PreambleCandidates() uint64 {
+	return d.preambleCandidates.Load()
 }
 
 // Demodulator is the DSP pipeline: feed it interleaved IQ bytes
 // via Process, receive validated Mode S frames in return. One
-// Demodulator per consumer; not safe to use concurrently.
+// Demodulator per consumer; not safe to use concurrently for
+// Process calls.
+//
+// The behaviour-toggle fields (errorCorrection, permissivePreamble)
+// and the preambleCandidates counter are atomic, so an operator
+// goroutine can flip flags or read the counter while another
+// goroutine is in Process — this is exactly the cmd/demod1090
+// TUI's pattern (input goroutine drives toggles; sampler
+// goroutine drives Process). Doc-stable invariant: Process
+// itself remains single-writer.
 //
 // magBuf is reused across Process calls to avoid per-call
 // allocation; a long-running session ends up with a buffer
@@ -140,8 +196,9 @@ type Demodulator struct {
 	magBuf   []uint16
 	frameBuf [LongFrameBytes]byte
 
-	errorCorrection    bool
-	permissivePreamble bool
+	errorCorrection    atomic.Bool
+	permissivePreamble atomic.Bool
+	preambleCandidates atomic.Uint64
 	icaos              *icaoCache
 }
 
@@ -204,11 +261,16 @@ func (d *Demodulator) Process(samples []byte) []Frame {
 // findPreambleOffsets dispatches to the strict or permissive
 // preamble detector based on the demodulator's configuration.
 func (d *Demodulator) findPreambleOffsets(mag []uint16) []int {
-	if d.permissivePreamble {
-		return FindPreamblesPermissive(mag)
+	var offsets []int
+	if d.permissivePreamble.Load() {
+		offsets = FindPreamblesPermissive(mag)
+	} else {
+		offsets = FindPreambles(mag)
 	}
 
-	return FindPreambles(mag)
+	d.preambleCandidates.Add(uint64(len(offsets))) //nolint:gosec // len is non-negative.
+
+	return offsets
 }
 
 // magnitudeChunk converts the interleaved IQ stream into a
@@ -343,7 +405,7 @@ func newFrame(
 // CRC, and Errors fields are updated in place when correction
 // succeeds; the frame is returned unchanged otherwise.
 func (d *Demodulator) applyCorrection(frame Frame) Frame {
-	if !d.errorCorrection {
+	if !d.errorCorrection.Load() {
 		return frame
 	}
 
