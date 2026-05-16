@@ -17,6 +17,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
@@ -58,8 +59,10 @@ type config struct {
 	decodeOutput       bool
 	probeStats         bool
 	autoGain           bool
+	autoSweep          bool
 	errorCorrection    bool
 	permissivePreamble bool
+	tui                bool
 
 	captureIQPath string
 	replayIQPath  string
@@ -161,10 +164,22 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 			"On bind failure the error message includes a hint to run lsof -i on the address.")
 	flagSet.BoolVar(&cfg.autoGain, "auto-gain", false,
 		"run the auto-tune algorithm at Open: pin Mixer/VGA at max, walk LNA "+
-			"down until the chip's IF AGC stops demanding aggressive attenuation. "+
-			"Overrides --gain and the per-stage flags.")
+			"down until the dongle's ADC stops clipping (host-side saturation "+
+			"fraction below threshold). Overrides --gain and the per-stage flags.")
+	flagSet.BoolVar(&cfg.autoSweep, "auto-sweep", false,
+		"3D LNA×Mix×VGA preflight sweep (~96s); see README")
 	flagSet.BoolVar(&cfg.probeStats, "probe-stats", false,
-		"open the device, wait for AGC lock, print signal stats to stderr, and exit")
+		"open the device, sample the I/Q stream, print host-side magnitude "+
+			"statistics (saturation fraction, RMS, peak, DC) to stderr and exit")
+	flagSet.BoolVar(&cfg.tui, "tui", false,
+		"open a live demodulator TUI instead of writing frames to stdout. "+
+			"Shows per-DF counters, single-bit-correction yield, preamble→frame "+
+			"ratio, scrolling recent frames, and live toggles for "+
+			"--permissive-preamble (p) and --error-correction (e). When the "+
+			"input is a real SDR, also exposes gain controls (l/L m/M v/V b), "+
+			"one-shot LNA auto-tune (a), and 3D LNA×Mix×VGA sweep (s) — both "+
+			"walkers optimise DF17-valid frames/sec. Mutually exclusive with "+
+			"--beast, --beast-listen, --decode, --capture-iq.")
 
 	if err := flagSet.Parse(args); err != nil {
 		return cfg, fmt.Errorf("flag parse: %w", err)
@@ -224,16 +239,18 @@ func gainOptions(cfg config) []rtl2832u.Option {
 }
 
 // baseOptions assembles the always-present rtl2832u.Options every code
-// path needs (centre frequency, sample rate, device index, and
-// frequency correction). Pulled out so probeSignalStats and
-// runStream stay in sync without copy-paste drift when a new
-// always-on knob lands.
-func baseOptions(cfg config) []rtl2832u.Option {
+// path needs (centre frequency, sample rate, device index,
+// frequency correction, and a stderr-bound logger so the driver's
+// auto-tune convergence and ppm-clamp warnings surface to the
+// operator). Pulled out so probeSignalStats and runStream stay in
+// sync without copy-paste drift when a new always-on knob lands.
+func baseOptions(cfg config, stderr io.Writer) []rtl2832u.Option {
 	return []rtl2832u.Option{
 		rtl2832u.WithCenterFreq(cfg.centerFreqHz),
 		rtl2832u.WithSampleRate(cfg.sampleRateHz),
 		rtl2832u.WithDevice(cfg.deviceIndex),
 		rtl2832u.WithFrequencyCorrection(cfg.freqCorrectionPPM),
+		rtl2832u.WithLogger(slog.New(slog.NewTextHandler(stderr, nil))),
 	}
 }
 
@@ -279,6 +296,47 @@ func filterOptions(cfg config) []rtl2832u.Option {
 // run is the real entry point — main() just calls os.Exit(run(...))
 // so tests can drive it with their own argv and capture stdout/
 // stderr without forking a subprocess.
+// validateConfig enforces the mutual-exclusion rules across
+// the cfg's flags. Returns 0 when the combination is legal,
+// otherwise writes a one-line diagnostic to stderr and returns
+// exit code 2 (usage error). Pulled out of run() so the
+// orchestration above stays inside revive's cyclomatic budget
+// and the rules read as a flat checklist.
+func validateConfig(cfg config, stderr io.Writer) int {
+	if cfg.captureIQPath != "" && cfg.replayIQPath != "" {
+		_, _ = fmt.Fprintln(stderr, "demod1090: --capture-iq and --replay-iq are mutually exclusive")
+
+		return 2
+	}
+
+	if cfg.beastOutput && cfg.decodeOutput {
+		_, _ = fmt.Fprintln(stderr, "demod1090: --beast and --decode are mutually exclusive")
+
+		return 2
+	}
+
+	if cfg.autoSweep && cfg.autoGain {
+		_, _ = fmt.Fprintln(stderr, "demod1090: --auto-sweep and --auto-gain are mutually exclusive")
+
+		return 2
+	}
+
+	if cfg.autoSweep && cfg.replayIQPath != "" {
+		_, _ = fmt.Fprintln(stderr, "demod1090: --auto-sweep cannot be used with --replay-iq (no live IQ to score)")
+
+		return 2
+	}
+
+	if cfg.tui && (cfg.beastOutput || cfg.decodeOutput || cfg.beastListenAddr != "" || cfg.captureIQPath != "") {
+		_, _ = fmt.Fprintln(stderr,
+			"demod1090: --tui is mutually exclusive with --beast, --decode, --beast-listen, --capture-iq")
+
+		return 2
+	}
+
+	return 0
+}
+
 func run(args []string, stdout, stderr io.Writer) int {
 	cfg, err := parseConfig(args, stderr)
 	if err != nil {
@@ -294,20 +352,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	if cfg.captureIQPath != "" && cfg.replayIQPath != "" {
-		_, _ = fmt.Fprintln(stderr, "demod1090: --capture-iq and --replay-iq are mutually exclusive")
-
-		return 2
-	}
-
-	if cfg.beastOutput && cfg.decodeOutput {
-		_, _ = fmt.Fprintln(stderr, "demod1090: --beast and --decode are mutually exclusive")
-
-		return 2
+	if code := validateConfig(cfg, stderr); code != 0 {
+		return code
 	}
 
 	if cfg.probeStats {
 		return probeSignalStats(ctx, cfg, stderr)
+	}
+
+	if cfg.tui {
+		return runTUIMode(ctx, cfg, stderr)
 	}
 
 	if cfg.replayIQPath != "" {
@@ -367,27 +421,33 @@ func buildDemodOptions(cfg config) []demod.Option {
 	return opts
 }
 
-// agcSettleDelay is how long we wait between Open and reading
-// SignalStats so the chip's analogue AGC has a chance to lock.
-// The chip's loop_gain default (20) is conservative — librtlsdr
-// observed ~200 ms is enough for a stable read on cold opens, so
-// 500 ms is comfortable headroom.
-const agcSettleDelay = 500 * time.Millisecond
+// probeSettleDelay is how long we wait between Open and the first
+// sample read. The URB ring is 32 × 16 KiB = 512 KiB (~110 ms of
+// samples at 2.4 MS/s); 500 ms is comfortable headroom for both
+// the tuner's analogue settle and for the ring to flush any pre-
+// gain-change buffering.
+const probeSettleDelay = 500 * time.Millisecond
+
+// probeSampleTarget is the minimum number of I/Q pairs the probe
+// reads before computing statistics. 128 K samples ≈ 54 ms at
+// 2.4 MS/s — long enough for SaturationFrac and RMS to stabilise
+// against a continuous source, short enough that the probe stays
+// snappy on a development laptop.
+const probeSampleTarget = 128 * 1024
 
 // probeSignalStats opens the device with the requested gain
-// configuration, waits for the chip's AGC to settle, samples
-// SignalStats `probeStatsSamples` times at `probeStatsInterval`
-// apart, and prints both the mean and the spread (min/max) of
-// each AGC value to stderr. Single-shot reads are noisy — ADS-B
-// is bursty so the AGC hunts — and the auto-tune metric we'll
-// drive off these values uses the average too.
+// configuration, waits for the URB ring to flush, reads a window
+// of raw I/Q samples, and prints host-side magnitude statistics
+// to stderr.
+//
+// The metric set is intentionally derived from the bulk endpoint
+// rather than the chip's AGC registers (see rtl2832u's
+// disableRFIFAGC for why the R820T2 path leaves those registers
+// effectively static). SaturationFrac is the clean overload
+// indicator, RMS tracks signal power, DCI/DCQ surface a tuner /
+// DC-cancellation problem if either drifts.
 func probeSignalStats(ctx context.Context, cfg config, stderr io.Writer) int {
-	const (
-		probeStatsSamples  = 16
-		probeStatsInterval = 30 * time.Millisecond
-	)
-
-	base := baseOptions(cfg)
+	base := baseOptions(cfg, stderr)
 	gain := gainOptions(cfg)
 	filt := filterOptions(cfg)
 	opts := make([]rtl2832u.Option, 0, len(base)+len(gain)+len(filt))
@@ -412,58 +472,38 @@ func probeSignalStats(ctx context.Context, cfg config, stderr io.Writer) int {
 	select {
 	case <-ctx.Done():
 		return 0
-	case <-time.After(agcSettleDelay):
+	case <-time.After(probeSettleDelay):
 	}
 
-	rfSum, ifSum := 0, 0
-	rfMin, ifMin := int(maxInt16), int(maxInt16)
-	rfMax, ifMax := int(minInt16), int(minInt16)
-	locks := 0
+	stats, err := rcv.ReadSampleStats(ctx, probeSampleTarget)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "demod1090: sample stats: %v\n", err)
 
-	for range probeStatsSamples {
-		stats, err := rcv.SignalStats()
-		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "demod1090: signal stats: %v\n", err)
-
-			return 1
-		}
-
-		rfSum += int(stats.RFAGCValue)
-		ifSum += int(stats.IFAGCValue)
-
-		rfMin = min(rfMin, int(stats.RFAGCValue))
-		rfMax = max(rfMax, int(stats.RFAGCValue))
-		ifMin = min(ifMin, int(stats.IFAGCValue))
-		ifMax = max(ifMax, int(stats.IFAGCValue))
-
-		if stats.AAGCLocked {
-			locks++
-		}
-
-		select {
-		case <-ctx.Done():
-			return 0
-		case <-time.After(probeStatsInterval):
-		}
+		return 1
 	}
 
-	_, _ = fmt.Fprintf(stderr,
-		"signal_stats samples=%d rf_agc_mean=%d rf_agc_min=%d rf_agc_max=%d "+
-			"if_agc_mean=%d if_agc_min=%d if_agc_max=%d locked=%d/%d\n",
-		probeStatsSamples,
-		rfSum/probeStatsSamples, rfMin, rfMax,
-		ifSum/probeStatsSamples, ifMin, ifMax,
-		locks, probeStatsSamples)
+	writeProbeStatsLine(stderr, stats)
 
 	return 0
 }
 
-// AGC value bounds, expressed as Go int constants so probeSignalStats
-// can seed running min/max accumulators without importing math.
-const (
-	minInt16 = -1 << 15
-	maxInt16 = 1<<15 - 1
-)
+// writeProbeStatsLine renders one SampleStats summary to w in the
+// stable "sample_stats key=value" format consumed by operators and
+// any downstream parser. Factored out so the format is unit-
+// testable without an open device.
+func writeProbeStatsLine(w io.Writer, stats rtl2832u.SampleStats) {
+	const percent = 100.0
+
+	_, _ = fmt.Fprintf(w,
+		"sample_stats samples=%d rms=%.2f peak=%.2f saturation=%.3f%% dci=%.2f dcq=%.2f\n",
+		stats.Samples,
+		stats.RMS,
+		stats.Peak,
+		stats.SaturationFrac*percent,
+		stats.DCI,
+		stats.DCQ,
+	)
+}
 
 // sampleReader is the subset of *rtl2832u.Receiver runStream consumes
 // once the device is open. Defining it here lets streamFrames take
@@ -484,7 +524,7 @@ type processFunc func(iq []byte) []demod.Frame
 // backend it returns 1 after rtl2832u.Open's helpful-error wrap surfaces
 // ErrUnsupportedPlatform / ErrNoDevice on stderr.
 func runStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int {
-	base := baseOptions(cfg)
+	base := baseOptions(cfg, stderr)
 	gain := gainOptions(cfg)
 	filt := filterOptions(cfg)
 	opts := make([]rtl2832u.Option, 0, len(base)+len(gain)+len(filt))
@@ -507,6 +547,12 @@ func runStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int {
 	}()
 
 	dem := demod.New(buildDemodOptions(cfg)...)
+
+	if cfg.autoSweep {
+		if code := runAutoSweepPreflight(ctx, rcv, dem, stderr); code != 0 {
+			return code
+		}
+	}
 
 	var streamReader sampleReader = rcv
 

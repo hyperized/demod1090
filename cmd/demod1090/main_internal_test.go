@@ -11,6 +11,7 @@ import (
 	"github.com/hyperized/demod1090/beast"
 	"github.com/hyperized/demod1090/beastsrv"
 	"github.com/hyperized/demod1090/demod"
+	"github.com/hyperized/rtl2832u"
 )
 
 func TestRunVersion(t *testing.T) {
@@ -618,6 +619,59 @@ type capturingPublisher struct {
 }
 
 func (c capturingPublisher) Publish(frame beast.Frame) { c.onPublish(frame) }
+
+func TestWriteProbeStatsLineFormat(t *testing.T) {
+	t.Parallel()
+
+	stats := rtl2832u.SampleStats{
+		Samples:        131_072,
+		DCI:            -0.42,
+		DCQ:            0.17,
+		RMS:            45.67,
+		Peak:           120.5,
+		SaturationFrac: 0.00345,
+	}
+
+	var buf bytes.Buffer
+	writeProbeStatsLine(&buf, stats)
+	line := buf.String()
+
+	// One stable line per call, terminated with a newline.
+	if !strings.HasSuffix(line, "\n") {
+		t.Errorf("output not newline-terminated: %q", line)
+	}
+
+	// Required key=value pairs. Values are formatted; key=val.* lets
+	// the test pin the schema without coupling to %.2f vs %.3f.
+	for _, want := range []string{
+		"samples=131072",
+		"rms=45.67",
+		"peak=120.50",
+		"saturation=0.345%",
+		"dci=-0.42",
+		"dcq=0.17",
+	} {
+		if !strings.Contains(line, want) {
+			t.Errorf("output missing %q; got: %s", want, line)
+		}
+	}
+}
+
+func TestWriteProbeStatsLineZeroValue(t *testing.T) {
+	t.Parallel()
+
+	// Zero SampleStats must render without panic and with zeroed
+	// numeric fields — the call site uses this when the loop
+	// terminates before any sample arrived (a guard, not the
+	// normal path).
+	var buf bytes.Buffer
+	writeProbeStatsLine(&buf, rtl2832u.SampleStats{})
+
+	got := buf.String()
+	if !strings.Contains(got, "samples=0") || !strings.Contains(got, "saturation=0.000%") {
+		t.Errorf("zero-valued render unexpected: %q", got)
+	}
+}
 
 func TestEncodeBeastFrameInvalidLengthLogsAndReturnsNil(t *testing.T) {
 	t.Parallel()
