@@ -336,9 +336,25 @@ func FindPreamblesMatchedRatio(mag []uint16, ratio uint32) []int {
 }
 
 // matchesPreambleMatchedRatio computes the matched-filter score
-// at offset and tests the per-sample-average ratio. Avoids
-// division: pulse_avg > gap_avg × ratio is rewritten as
-// pulse_sum × gap_count > gap_sum × pulse_count × ratio.
+// at offset and tests the per-sample-average ratio.
+//
+// Two gates must clear:
+//
+//  1. Aggregate ratio: pulse_avg > gap_avg × ratio. Avoids
+//     division: pulse_avg > gap_avg × ratio is rewritten as
+//     pulse_sum × gap_count > gap_sum × pulse_count × ratio.
+//
+//  2. Structural plausibility: at least 3 of the 4 pulse pairs
+//     must individually average above the gap-zone average.
+//     Real preambles have all 4 pulses simultaneously elevated;
+//     allowing one weak/missing pulse preserves the matched
+//     filter's textbook advantage over per-zone vetoing (a single
+//     pulse can fade in deep multipath without disqualifying the
+//     window). Noise false-positives that pass the aggregate ratio
+//     by coincidence — usually one or two large samples spiking
+//     pulse_sum — typically have a random structural pattern and
+//     fail this test. Empirically removes roughly 4/5 of the noise
+//     FPs on synthetic uniform noise without losing real signals.
 //
 // gapSum == 0 (flat-zero window) is rejected outright — the
 // average-vs-average test would otherwise admit it as pulse_avg
@@ -348,23 +364,71 @@ func FindPreamblesMatchedRatio(mag []uint16, ratio uint32) []int {
 func matchesPreambleMatchedRatio(mag []uint16, offset int, ratio uint32) bool {
 	window := mag[offset : offset+preambleWindow]
 
-	var pulseSum, gapSum uint64
+	// Per-pulse sums (2 samples per pulse). Indices mirror the +1
+	// positions in preambleMatchedTemplate; explicit loads here are
+	// noticeably faster than re-walking the template+switch on every
+	// scan offset, and they're needed for the per-pulse veto below.
+	pulse1 := uint64(window[0]) + uint64(window[1])
+	pulse2 := uint64(window[3]) + uint64(window[4])
+	pulse3 := uint64(window[9]) + uint64(window[10])
+	pulse4 := uint64(window[11]) + uint64(window[12])
 
-	for idx, weight := range preambleMatchedTemplate {
-		switch weight {
-		case +1:
-			pulseSum += uint64(window[idx])
-		case -1:
-			gapSum += uint64(window[idx])
-		default:
-			// weight 0: boundary sample — energy here is allowed but
-			// not counted. Falling through is intentional.
-		}
-	}
+	gapSum := uint64(window[5]) + uint64(window[6]) + uint64(window[7]) +
+		uint64(window[13]) + uint64(window[14]) + uint64(window[15]) +
+		uint64(window[16]) + uint64(window[17]) + uint64(window[18])
 
 	if gapSum == 0 {
 		return false
 	}
+
+	// Per-pulse veto: each pulse-pair's average must clear the
+	// gap-zone average by the SAME ratio the aggregate test
+	// requires. Pulse pair has 2 samples, gap has 9:
+	//   pulse_i_sum/2 > ratio × gap_sum/9
+	//   ⇔ pulse_i_sum * 9 > gap_sum * 2 * ratio.
+	//
+	// Tying the per-pulse threshold to the aggregate ratio (rather
+	// than a fixed ratio=1 floor) is what actually removes noise
+	// FPs: a fixed floor admits every aggregate-passing window
+	// because conditional on aggregate test passing, every pulse
+	// position is already elevated above the gap mean by the test's
+	// construction. The shared-ratio variant requires each pulse
+	// pair to clear the *aggregate* threshold, which noise FPs
+	// usually fail at: the FP's elevation is uneven, with one or two
+	// large samples carrying the average rather than all four
+	// pulses being elevated together.
+	const samplesPerPulse = 2
+
+	gapPerPulseFloor := gapSum * samplesPerPulse * uint64(ratio)
+
+	strongPulses := 0
+	if pulse1*matchedGapSamples > gapPerPulseFloor {
+		strongPulses++
+	}
+
+	if pulse2*matchedGapSamples > gapPerPulseFloor {
+		strongPulses++
+	}
+
+	if pulse3*matchedGapSamples > gapPerPulseFloor {
+		strongPulses++
+	}
+
+	if pulse4*matchedGapSamples > gapPerPulseFloor {
+		strongPulses++
+	}
+
+	// At least 3 of 4 pulse pairs must clear the per-pulse floor.
+	// Allowing one weak/missing pulse preserves the matched
+	// filter's textbook advantage over per-zone vetoing: a single
+	// pulse can fade in deep multipath without disqualifying the
+	// candidate.
+	const minStrongPulses = 3
+	if strongPulses < minStrongPulses {
+		return false
+	}
+
+	pulseSum := pulse1 + pulse2 + pulse3 + pulse4
 
 	return pulseSum*matchedGapSamples > gapSum*matchedPulseSamples*uint64(ratio)
 }

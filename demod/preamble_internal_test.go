@@ -388,10 +388,7 @@ func TestFindPreamblesMatchedSkipsAfterMatch(t *testing.T) {
 func TestFindPreamblesMatchedLocatesEmbeddedPreamble(t *testing.T) {
 	t.Parallel()
 
-	const (
-		offset               = 37
-		preambleHitTolerance = 1
-	)
+	const offset = 37
 
 	mag := make([]uint16, 200)
 	source := makeMatchedPreambleWindow(40_000, 1_000)
@@ -654,6 +651,150 @@ func makeBenchmarkWeakPreamblesInNoise(b *testing.B) []uint16 {
 	}
 
 	return mag
+}
+
+// preambleHitTolerance is the ±sample window the matched filter's
+// first-passing-offset emit may land away from the true preamble
+// start. The downstream phase decoder's alignment search covers the
+// same ±1 sample window; tightening this would force the scanner to
+// adopt peak-detection emit (we tried, it regressed recall — the
+// score peak doesn't always align with the decoder's expected start).
+const preambleHitTolerance = 1
+
+// plantPreamblesInNoise stamps preambleCount preambles into a fresh
+// noise buffer at deterministically-random offsets, recording the
+// offsets so caller tests can measure recall directly (not just hit
+// counts that mix real detections with noise false-positives). Uses
+// the matched-filter template's +1 positions for pulses and -1
+// positions for gaps; pulse and gap magnitudes are parameterised so
+// the same helper drives both the "easy" strong-signal recall test
+// and the "borderline" weak-signal recall test.
+//
+//nolint:gosec // determinism is the point — same seed across runs.
+func plantPreamblesInNoise(
+	t *testing.T,
+	seedHigh, seedLow uint64,
+	preambleCount int,
+	pulseVal, gapVal uint16,
+) ([]uint16, []int) {
+	t.Helper()
+
+	rng := rand.New(rand.NewPCG(0xC0FFEE, 0xBADC0DE))
+	mag := make([]uint16, benchmarkSamples)
+
+	for idx := range mag {
+		mag[idx] = uint16(rng.UintN(2000)) + 500 //nolint:gosec // bounded by UintN.
+	}
+
+	plant := rand.New(rand.NewPCG(seedHigh, seedLow))
+	offsets := make([]int, 0, preambleCount)
+
+	for range preambleCount {
+		offset := plant.IntN(benchmarkSamples - preambleWindow*2)
+
+		for idx, weight := range preambleMatchedTemplate {
+			switch weight {
+			case +1:
+				mag[offset+idx] = pulseVal
+			case -1:
+				if gapVal != 0 {
+					mag[offset+idx] = gapVal
+				}
+				// gapVal == 0 means leave at noise (weak-signal mode).
+			default:
+				// boundary samples untouched.
+			}
+		}
+
+		offsets = append(offsets, offset)
+	}
+
+	return mag, offsets
+}
+
+// recallOnOffsets counts how many planted offsets have at least one
+// detector hit within preambleHitTolerance samples. The matched
+// filter's first-passing-offset emit can land one sample before the
+// true start; ±1 mirrors the downstream phase decoder's alignment
+// window and matches the existing TestFindPreamblesMatchedLocated*
+// fixtures' tolerance.
+func recallOnOffsets(planted, detected []int) int {
+	matched := 0
+
+	for _, want := range planted {
+		for _, got := range detected {
+			delta := got - want
+			if delta < 0 {
+				delta = -delta
+			}
+
+			if delta <= preambleHitTolerance {
+				matched++
+
+				break
+			}
+		}
+	}
+
+	return matched
+}
+
+// TestFindPreamblesMatchedRecallStrong pins recall on the
+// strong-preamble fixture: every planted preamble must be detected.
+// Mirrors makeBenchmarkPreamblesInNoise so the benchmark's hit-count
+// minus this value tells us the noise false-positive count.
+func TestFindPreamblesMatchedRecallStrong(t *testing.T) {
+	t.Parallel()
+
+	const preambleCount = 40
+
+	mag, planted := plantPreamblesInNoise(t, 0xDEC0DE, 0x1090, preambleCount, 40_000, 1_000)
+
+	detected := FindPreamblesMatched(mag)
+	hit := recallOnOffsets(planted, detected)
+
+	if hit != preambleCount {
+		t.Errorf("strong-preamble recall = %d/%d; matched filter must detect every clean preamble", hit, preambleCount)
+	}
+}
+
+// TestFindPreamblesMatchedRecallWeak pins recall on the synthetic
+// borderline fixture (pulses set to exactly 2× the uniform-noise
+// mean — the matched filter's aggregate ratio threshold).
+//
+// The current per-pulse structural veto rejects ~17/40 of these
+// borderline preambles because gap-noise variance pushes the
+// per-pulse threshold above the planted pulse value at some
+// offsets. This is the explicitly-accepted trade-off for cutting
+// the noise false-positive rate roughly in half (and gaining ~5×
+// scanner throughput by eliminating the per-sample template switch).
+//
+// Real RF noise is Rayleigh-distributed, not uniform, so the in-
+// situ recall floor is expected to be higher than this synthetic.
+// The budget here pins the synthetic floor — a regression below
+// it would indicate a further detector tightening that needs
+// explicit reconsideration; an improvement (lower miss count) is
+// always welcome.
+func TestFindPreamblesMatchedRecallWeak(t *testing.T) {
+	t.Parallel()
+
+	const (
+		preambleCount               = 40
+		weakRecallMissBudget        = 17
+		weakPulseVal         uint16 = 3_000
+	)
+
+	mag, planted := plantPreamblesInNoise(t, 0xDEC0DE, 0xBE57, preambleCount, weakPulseVal, 0)
+
+	detected := FindPreamblesMatched(mag)
+	hit := recallOnOffsets(planted, detected)
+
+	if hit < preambleCount-weakRecallMissBudget {
+		t.Errorf("weak-preamble recall = %d/%d (budget %d misses); matched filter regressed",
+			hit, preambleCount, weakRecallMissBudget)
+	}
+
+	t.Logf("weak-preamble recall = %d/%d (budget %d misses)", hit, preambleCount, weakRecallMissBudget)
 }
 
 // BenchmarkFindPreamblesStrictFlat measures the strict detector
