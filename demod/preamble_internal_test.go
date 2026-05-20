@@ -613,6 +613,49 @@ func makeBenchmarkPreamblesInNoise(b *testing.B) []uint16 {
 	return mag
 }
 
+// makeBenchmarkWeakPreamblesInNoise — like makeBenchmarkPreamblesInNoise
+// but with pulses only marginally above the noise floor and the gap
+// positions left at their underlying noise value. Designed to expose
+// recall differences between the detectors: per-zone tests (strict,
+// permissive) often miss low-SNR preambles because individual zone
+// arithmetic crosses the threshold from the wrong side; the matched
+// filter recovers them by aggregating evidence across all four pulse
+// positions at once. The hit count is the recall signal — throughput
+// stays comparable to the strong-preamble fixture.
+func makeBenchmarkWeakPreamblesInNoise(b *testing.B) []uint16 {
+	b.Helper()
+
+	mag := makeBenchmarkNoise(b)
+
+	//nolint:gosec // determinism is the point here.
+	rng := rand.New(rand.NewPCG(0xDEC0DE, 0xBE57))
+
+	const (
+		preambleCount = 40
+		// weakPulseVal sits at ~2× the underlying noise mean (~1500).
+		// Below this the matched filter also misses; above this strict
+		// starts to pass. Tuned to differentiate the three detectors
+		// without producing a degenerate "everybody zero" or
+		// "everybody perfect" benchmark.
+		weakPulseVal = 3_000
+	)
+
+	for range preambleCount {
+		offset := rng.IntN(benchmarkSamples - preambleWindow*2)
+
+		for idx, weight := range preambleMatchedTemplate {
+			if weight == +1 {
+				mag[offset+idx] = weakPulseVal
+			}
+			// gap positions (-1) and boundaries (0) stay at the
+			// underlying noise value — real preamble gaps are not
+			// artificially quiet, just "no signal."
+		}
+	}
+
+	return mag
+}
+
 // BenchmarkFindPreamblesStrictFlat measures the strict detector
 // on a flat-zero buffer — the floor: pulse/gap arithmetic with
 // every window rejected on minHigh ≤ maxLow.
@@ -725,6 +768,57 @@ func BenchmarkFindPreamblesMatchedNoise(b *testing.B) {
 // passing-run state machine plus post-peak skip suppression.
 func BenchmarkFindPreamblesMatchedWithPreambles(b *testing.B) {
 	mag := makeBenchmarkPreamblesInNoise(b)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(mag) * 2))
+
+	var hits int
+	for b.Loop() {
+		hits = len(FindPreamblesMatched(mag))
+	}
+
+	b.ReportMetric(float64(hits), "hits")
+}
+
+// BenchmarkFindPreamblesStrictWeak — strict detector on low-SNR
+// preambles. Hit count is the recall signal: strict should miss
+// most weak preambles because gap-zone noise peaks routinely meet
+// or exceed the weak pulse value.
+func BenchmarkFindPreamblesStrictWeak(b *testing.B) {
+	mag := makeBenchmarkWeakPreamblesInNoise(b)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(mag) * 2))
+
+	var hits int
+	for b.Loop() {
+		hits = len(FindPreambles(mag))
+	}
+
+	b.ReportMetric(float64(hits), "hits")
+}
+
+// BenchmarkFindPreamblesPermissiveWeak — permissive detector on
+// low-SNR preambles. Should recover more than strict but still
+// misses a fraction because zone-sum arithmetic loses information.
+func BenchmarkFindPreamblesPermissiveWeak(b *testing.B) {
+	mag := makeBenchmarkWeakPreamblesInNoise(b)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(mag) * 2))
+
+	var hits int
+	for b.Loop() {
+		hits = len(FindPreamblesPermissive(mag))
+	}
+
+	b.ReportMetric(float64(hits), "hits")
+}
+
+// BenchmarkFindPreamblesMatchedWeak — matched filter on low-SNR
+// preambles. Should hit the largest fraction by aggregating
+// evidence across all four pulse positions; the gap also counts as
+// negative evidence so per-window scoring is sharper than the
+// per-zone tests' averaging.
+func BenchmarkFindPreamblesMatchedWeak(b *testing.B) {
+	mag := makeBenchmarkWeakPreamblesInNoise(b)
 	b.ReportAllocs()
 	b.SetBytes(int64(len(mag) * 2))
 
