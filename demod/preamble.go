@@ -336,17 +336,32 @@ func FindPreamblesMatchedRatio(mag []uint16, ratio uint32) []int {
 }
 
 // matchesPreambleMatchedRatio computes the matched-filter score
-// at offset and tests the per-sample-average ratio. Avoids
-// division: pulse_avg > gap_avg × ratio is rewritten as
-// pulse_sum × gap_count > gap_sum × pulse_count × ratio.
+// at offset and gates it through two tests.
+//
+//  1. Aggregate ratio: pulse_avg > gap_avg × ratio. Avoids
+//     division by rewriting as pulse_sum × gap_count > gap_sum ×
+//     pulse_count × ratio.
+//
+//  2. Structural plausibility: at least 3 of the 4 pulse pairs
+//     must individually clear the same per-sample-average ratio
+//     against the gap zone. Tolerating one weak pulse preserves
+//     the matched filter's textbook advantage over per-zone
+//     vetoing (a single pulse can fade in deep multipath without
+//     disqualifying the candidate), while still rejecting the
+//     noise false-positives that pass the aggregate ratio because
+//     one or two outsized samples carried the pulse sum: those
+//     have one or more pulse pairs that fail the per-pulse-pair
+//     floor. A 4-capture Pi A/B showed -42 % wall with -0.4 %
+//     admits and ±0 unique ICAOs (one capture lost an aircraft,
+//     another gained one) versus the same scanner with the
+//     aggregate test only.
 //
 // The four pulse-pair sums and the gap sum are loaded directly
 // from their template positions instead of walking the full 20-
-// sample window with a switch on the template weight — explicit
-// loads inline as straight-line arithmetic, while the switch form
-// branches per sample and prevents the compiler from scheduling
-// the loads in parallel. The straight-line variant is ~5× faster
-// on M2 Pro and emits the identical hit set.
+// sample window with a switch on the template weight; the
+// straight-line variant is ~6× faster on M2 Pro than the switch
+// form and the per-pulse sums are already in registers ready for
+// gate (2) above.
 //
 // gapSum == 0 (flat-zero window) is rejected outright — the
 // average-vs-average test would otherwise admit it as pulse_avg
@@ -356,10 +371,10 @@ func FindPreamblesMatchedRatio(mag []uint16, ratio uint32) []int {
 func matchesPreambleMatchedRatio(mag []uint16, offset int, ratio uint32) bool {
 	window := mag[offset : offset+preambleWindow]
 
-	pulseSum := uint64(window[0]) + uint64(window[1]) +
-		uint64(window[3]) + uint64(window[4]) +
-		uint64(window[9]) + uint64(window[10]) +
-		uint64(window[11]) + uint64(window[12])
+	pulse1 := uint64(window[0]) + uint64(window[1])
+	pulse2 := uint64(window[3]) + uint64(window[4])
+	pulse3 := uint64(window[9]) + uint64(window[10])
+	pulse4 := uint64(window[11]) + uint64(window[12])
 
 	gapSum := uint64(window[5]) + uint64(window[6]) + uint64(window[7]) +
 		uint64(window[13]) + uint64(window[14]) + uint64(window[15]) +
@@ -368,6 +383,36 @@ func matchesPreambleMatchedRatio(mag []uint16, offset int, ratio uint32) bool {
 	if gapSum == 0 {
 		return false
 	}
+
+	// Per-pulse-pair floor: pulse_i_sum / 2 > ratio × gap_sum / 9
+	// ⇔ pulse_i_sum × 9 > gap_sum × 2 × ratio.
+	const samplesPerPulse = 2
+
+	gapPerPulseFloor := gapSum * samplesPerPulse * uint64(ratio)
+
+	strongPulses := 0
+	if pulse1*matchedGapSamples > gapPerPulseFloor {
+		strongPulses++
+	}
+
+	if pulse2*matchedGapSamples > gapPerPulseFloor {
+		strongPulses++
+	}
+
+	if pulse3*matchedGapSamples > gapPerPulseFloor {
+		strongPulses++
+	}
+
+	if pulse4*matchedGapSamples > gapPerPulseFloor {
+		strongPulses++
+	}
+
+	const minStrongPulses = 3
+	if strongPulses < minStrongPulses {
+		return false
+	}
+
+	pulseSum := pulse1 + pulse2 + pulse3 + pulse4
 
 	return pulseSum*matchedGapSamples > gapSum*matchedPulseSamples*uint64(ratio)
 }

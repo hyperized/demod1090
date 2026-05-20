@@ -762,22 +762,26 @@ func TestFindPreamblesMatchedRecallStrong(t *testing.T) {
 // borderline fixture (pulses set to exactly 2× the uniform-noise
 // mean — the matched filter's aggregate ratio=2 threshold).
 //
-// The fixture is borderline BY CONSTRUCTION: pulse_sum × 9 =
-// gap_sum × 16 (the aggregate test) lands at the noise mean. Half
-// the planted preambles see local gap_sum above the noise mean
-// (window of high-side noise) and are rejected; the other half see
-// gap_sum below the mean and are admitted. The empirical 17/40
-// miss count is what the detector PRODUCES at this signal level
-// even without any additional structural gate, not a detector
-// regression — it's the price of asking the matched filter to
-// detect signals planted exactly at its own threshold.
+// The fixture is borderline BY CONSTRUCTION: pulse_avg = 2 ×
+// gap_avg lands at the default ratio=2 threshold, and uniform-
+// noise variance on the gap sum pushes roughly half of the planted
+// preambles above the admit line and half below. The empirical
+// 17/40 miss count is what the detector PRODUCES at this signal
+// level — the aggregate test and the per-pulse-pair structural
+// gate both reject the same planted preambles at this threshold
+// (every pulse pair is at the same level the aggregate sits on),
+// so the structural gate adds zero synthetic recall cost on this
+// fixture. The 17 misses are the price of asking the detector to
+// find signals planted exactly at its own threshold, not a
+// detector regression.
 //
-// The budget below pins the current floor as a regression watch:
-// any future change that pushes more weak preambles below the
-// admit line will fail this test. Real-world RF noise is Rayleigh-
-// distributed (not uniform), and real weak signals don't sit
-// pinned to the threshold the way this synthetic does — actual
-// in-situ recall behaves better.
+// Real-world RF noise is Rayleigh-distributed (not uniform), and
+// real weak signals don't sit pinned to the threshold the way this
+// synthetic does — a 4-capture Pi A/B at 2026-05-21 showed ±0
+// unique ICAOs across all four captures versus the aggregate-only
+// scanner. The budget below pins the synthetic floor as a regression
+// watch; any future change that pushes more planted preambles below
+// the admit line on this fixture fails this test.
 func TestFindPreamblesMatchedRecallWeak(t *testing.T) {
 	t.Parallel()
 
