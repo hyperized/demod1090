@@ -760,21 +760,24 @@ func TestFindPreamblesMatchedRecallStrong(t *testing.T) {
 
 // TestFindPreamblesMatchedRecallWeak pins recall on the synthetic
 // borderline fixture (pulses set to exactly 2× the uniform-noise
-// mean — the matched filter's aggregate ratio threshold).
+// mean — the matched filter's aggregate ratio=2 threshold).
 //
-// The current per-pulse structural veto rejects ~17/40 of these
-// borderline preambles because gap-noise variance pushes the
-// per-pulse threshold above the planted pulse value at some
-// offsets. This is the explicitly-accepted trade-off for cutting
-// the noise false-positive rate roughly in half (and gaining ~5×
-// scanner throughput by eliminating the per-sample template switch).
+// The fixture is borderline BY CONSTRUCTION: pulse_sum × 9 =
+// gap_sum × 16 (the aggregate test) lands at the noise mean. Half
+// the planted preambles see local gap_sum above the noise mean
+// (window of high-side noise) and are rejected; the other half see
+// gap_sum below the mean and are admitted. The empirical 17/40
+// miss count is what the detector PRODUCES at this signal level
+// even without any additional structural gate, not a detector
+// regression — it's the price of asking the matched filter to
+// detect signals planted exactly at its own threshold.
 //
-// Real RF noise is Rayleigh-distributed, not uniform, so the in-
-// situ recall floor is expected to be higher than this synthetic.
-// The budget here pins the synthetic floor — a regression below
-// it would indicate a further detector tightening that needs
-// explicit reconsideration; an improvement (lower miss count) is
-// always welcome.
+// The budget below pins the current floor as a regression watch:
+// any future change that pushes more weak preambles below the
+// admit line will fail this test. Real-world RF noise is Rayleigh-
+// distributed (not uniform), and real weak signals don't sit
+// pinned to the threshold the way this synthetic does — actual
+// in-situ recall behaves better.
 func TestFindPreamblesMatchedRecallWeak(t *testing.T) {
 	t.Parallel()
 
