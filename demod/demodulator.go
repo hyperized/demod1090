@@ -100,6 +100,23 @@ func WithPermissivePreamble() Option {
 	return func(d *Demodulator) { d.permissivePreamble.Store(true) }
 }
 
+// WithPermissivePreambleRatio sets the pulse:gap ratio floor the
+// permissive detector enforces when the toggle is on. Ratios
+// below MinPermissivePreambleRatio are silently clamped up to
+// the minimum — a zero ratio would unconditionally admit every
+// sample window.
+//
+// Has no effect when WithPermissivePreamble is not also set:
+// the strict detector uses preambleHighLowRatio, which is not
+// tunable.
+func WithPermissivePreambleRatio(ratio uint32) Option {
+	if ratio < MinPermissivePreambleRatio {
+		ratio = MinPermissivePreambleRatio
+	}
+
+	return func(d *Demodulator) { d.permissivePreambleRatio.Store(ratio) }
+}
+
 // WithErrorCorrection enables single-bit Mode S error correction
 // inside Process. When a decoded frame has a non-zero CRC residual,
 // the demod runs the syndrome-table lookup from CorrectSingleBitError
@@ -137,6 +154,23 @@ func (d *Demodulator) SetPermissivePreamble(enable bool) {
 // Reads are atomic; safe to call from any goroutine.
 func (d *Demodulator) PermissivePreamble() bool {
 	return d.permissivePreamble.Load()
+}
+
+// SetPermissivePreambleRatio updates the ratio floor at runtime.
+// Same atomic-safe pattern as SetPermissivePreamble. Clamps to
+// MinPermissivePreambleRatio on under-flow.
+func (d *Demodulator) SetPermissivePreambleRatio(ratio uint32) {
+	if ratio < MinPermissivePreambleRatio {
+		ratio = MinPermissivePreambleRatio
+	}
+
+	d.permissivePreambleRatio.Store(ratio)
+}
+
+// PermissivePreambleRatio reports the current ratio.
+// Reads are atomic.
+func (d *Demodulator) PermissivePreambleRatio() uint32 {
+	return d.permissivePreambleRatio.Load()
 }
 
 // SetErrorCorrection flips the single-bit error-correction
@@ -196,19 +230,23 @@ type Demodulator struct {
 	magBuf   []uint16
 	frameBuf [LongFrameBytes]byte
 
-	errorCorrection    atomic.Bool
-	permissivePreamble atomic.Bool
-	preambleCandidates atomic.Uint64
-	icaos              *icaoCache
+	errorCorrection         atomic.Bool
+	permissivePreamble      atomic.Bool
+	permissivePreambleRatio atomic.Uint32
+	preambleCandidates      atomic.Uint64
+	icaos                   *icaoCache
 }
 
 // New builds a Demodulator with the given options. Defaults:
-// sample rate 2.4 MS/s (DefaultSampleRateHz).
+// sample rate 2.4 MS/s (DefaultSampleRateHz), permissive-preamble
+// ratio DefaultPermissivePreambleRatio (used only when the toggle
+// is on).
 func New(opts ...Option) *Demodulator {
 	demod := &Demodulator{
 		sampleRateHz: DefaultSampleRateHz,
 		icaos:        newICAOCache(icaoCacheCapacity),
 	}
+	demod.permissivePreambleRatio.Store(DefaultPermissivePreambleRatio)
 
 	for _, opt := range opts {
 		opt(demod)
@@ -263,7 +301,7 @@ func (d *Demodulator) Process(samples []byte) []Frame {
 func (d *Demodulator) findPreambleOffsets(mag []uint16) []int {
 	var offsets []int
 	if d.permissivePreamble.Load() {
-		offsets = FindPreamblesPermissive(mag)
+		offsets = FindPreamblesPermissiveRatio(mag, d.permissivePreambleRatio.Load())
 	} else {
 		offsets = FindPreambles(mag)
 	}

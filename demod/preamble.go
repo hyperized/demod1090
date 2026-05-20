@@ -61,13 +61,31 @@ const (
 	// while still catching weak-but-clean signals.
 	preambleHighLowRatio = 4
 
-	// zonePreambleRatio is the per-zone min-pulse / max-gap floor
-	// for the zone-based detector. Each pulse zone's strongest
-	// sample must beat the noisiest sample in any gap zone by
-	// this factor. Looser than strict's all-pairs veto because
-	// zones absorb sub-sample drift; each pulse is asserted
-	// independently rather than as a population average.
-	zonePreambleRatio = 3
+	// zonePreambleRatio is the DEFAULT per-zone min-pulse / max-gap
+	// floor for the zone-based detector. Each pulse zone's strongest
+	// sample must beat the noisiest sample in any gap zone by this
+	// factor. Looser than strict's all-pairs veto because zones
+	// absorb sub-sample drift; each pulse is asserted independently
+	// rather than as a population average.
+	//
+	// 2 was chosen empirically: 3 is too strict on real 2.4 MS/s
+	// captures (rejects ~70% of preambles dump1090-fa accepts on
+	// the same IQ), 1 admits ratio-floor noise that overruns the
+	// downstream phase loop. Use FindPreamblesPermissiveRatio or
+	// WithPermissivePreambleRatio to override per-call / per-
+	// demodulator.
+	zonePreambleRatio = 2
+
+	// DefaultPermissivePreambleRatio is the public default ratio
+	// the permissive detector uses when callers don't pass an
+	// explicit value. Mirrors zonePreambleRatio.
+	DefaultPermissivePreambleRatio uint32 = zonePreambleRatio
+
+	// MinPermissivePreambleRatio is the lowest legal ratio. Below
+	// this every gap zone passes (the min-pulse > 0 × max-gap floor
+	// always holds), turning the detector into "any sample window
+	// is a preamble" — useless for downstream consumers.
+	MinPermissivePreambleRatio uint32 = 1
 )
 
 // preambleHighIdx and preambleLowIdx index into the magnitude
@@ -101,11 +119,34 @@ func FindPreambles(mag []uint16) []int {
 // alignment of a real preamble fails it. This matcher takes
 // MAX(adjacent samples) over each pulse's plausible range and
 // MAX over each guaranteed-gap range, then asserts that every
-// pulse's max beats the loudest gap sample by zonePreambleRatio.
-// Recovers the ~96% of real preambles strict misses on real-world
-// 2.4 MS/s captures (validated against dump1090 baselines).
+// pulse's max beats the loudest gap sample by
+// DefaultPermissivePreambleRatio.
+//
+// Use FindPreamblesPermissiveRatio when you need a different
+// ratio without rebuilding (e.g. CLI-tunable recall/precision).
 func FindPreamblesPermissive(mag []uint16) []int {
-	return scanForPreambles(mag, matchesPreambleZones)
+	return FindPreamblesPermissiveRatio(mag, DefaultPermissivePreambleRatio)
+}
+
+// FindPreamblesPermissiveRatio is FindPreamblesPermissive with
+// an explicit pulse:gap ratio threshold. Ratios below
+// MinPermissivePreambleRatio are clamped up to the minimum (a
+// zero ratio would unconditionally admit every window).
+//
+// Lowering the ratio raises recall and lowers precision: more
+// candidates reach the multi-phase decoder, more of them fail
+// CRC, and downstream gating (CRC + icaofilter) bears the cost.
+// On real 2.4 MS/s captures, dropping from 3 → 2 triples the
+// CRC-clean frame yield; 2 → 1 doubles it again at a 30× raw-
+// candidate cost.
+func FindPreamblesPermissiveRatio(mag []uint16, ratio uint32) []int {
+	if ratio < MinPermissivePreambleRatio {
+		ratio = MinPermissivePreambleRatio
+	}
+
+	return scanForPreambles(mag, func(window []uint16, offset int) bool {
+		return matchesPreambleZonesRatio(window, offset, ratio)
+	})
 }
 
 // scanForPreambles is the shared hot loop. The matcher closure
@@ -210,8 +251,14 @@ func matchesPreambleStrict(mag []uint16, offset int) bool {
 // "high-low-high-low" structural test while remaining tolerant
 // of which integer sample inside each zone holds the energy.
 //
+// matchesPreambleZonesRatio is the zone-based hot-path
+// arithmetic parameterised by the pulse:gap ratio floor. Pulled
+// out as a named function so FindPreamblesPermissiveRatio and
+// the runtime-tunable Demodulator path can share one
+// implementation without re-entering the closure layer.
+//
 //nolint:mnd // hot-path zone arithmetic; the constants ARE the documentation.
-func matchesPreambleZones(mag []uint16, offset int) bool {
+func matchesPreambleZonesRatio(mag []uint16, offset int, ratio uint32) bool {
 	window := mag[offset : offset+preambleWindow]
 
 	pulse1 := max(window[0], window[1])
@@ -230,5 +277,5 @@ func matchesPreambleZones(mag []uint16, offset int) bool {
 
 	minPulse := min(pulse1, pulse2, pulse3, pulse4)
 
-	return uint32(minPulse) > uint32(maxGap)*zonePreambleRatio
+	return uint32(minPulse) > uint32(maxGap)*ratio
 }

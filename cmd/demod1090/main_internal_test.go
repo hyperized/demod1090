@@ -113,6 +113,91 @@ func TestParseConfigBeastFlag(t *testing.T) {
 	}
 }
 
+func TestParseConfigPreambleRatioParses(t *testing.T) {
+	t.Parallel()
+
+	var stderr bytes.Buffer
+
+	cfg, err := parseConfig([]string{"-permissive-preamble", "-preamble-ratio", "4"}, &stderr)
+	if err != nil {
+		t.Fatalf("parseConfig: %v", err)
+	}
+
+	if !cfg.permissivePreamble {
+		t.Error("permissivePreamble = false, want true")
+	}
+
+	if cfg.permissivePreambleRatio != 4 {
+		t.Errorf("permissivePreambleRatio = %d, want 4", cfg.permissivePreambleRatio)
+	}
+}
+
+func TestParseConfigPreambleRatioDefaultsToZero(t *testing.T) {
+	t.Parallel()
+
+	var stderr bytes.Buffer
+
+	cfg, err := parseConfig(nil, &stderr)
+	if err != nil {
+		t.Fatalf("parseConfig: %v", err)
+	}
+
+	if cfg.permissivePreambleRatio != 0 {
+		t.Errorf("default permissivePreambleRatio = %d, want 0 (library default sentinel)",
+			cfg.permissivePreambleRatio)
+	}
+}
+
+func TestRunRejectsNegativePreambleRatio(t *testing.T) {
+	t.Parallel()
+
+	var stdout, stderr bytes.Buffer
+
+	rc := run([]string{"-preamble-ratio", "-1"}, &stdout, &stderr)
+	if rc != 2 {
+		t.Errorf("run rc = %d, want 2 (usage error)", rc)
+	}
+
+	if !strings.Contains(stderr.String(), "preamble-ratio") {
+		t.Errorf("stderr = %q, want diagnostic mentioning preamble-ratio", stderr.String())
+	}
+}
+
+func TestBuildDemodOptionsAppendsRatioWhenSet(t *testing.T) {
+	t.Parallel()
+
+	cfg := config{
+		sampleRateHz:            2_400_000,
+		permissivePreamble:      true,
+		permissivePreambleRatio: 5,
+	}
+
+	opts := buildDemodOptions(cfg)
+
+	dem := demod.New(opts...)
+	if got := dem.PermissivePreambleRatio(); got != 5 {
+		t.Errorf("after applying buildDemodOptions, ratio = %d, want 5", got)
+	}
+}
+
+func TestBuildDemodOptionsSkipsRatioWhenZero(t *testing.T) {
+	t.Parallel()
+
+	cfg := config{
+		sampleRateHz:            2_400_000,
+		permissivePreamble:      true,
+		permissivePreambleRatio: 0,
+	}
+
+	opts := buildDemodOptions(cfg)
+
+	dem := demod.New(opts...)
+	if got := dem.PermissivePreambleRatio(); got != demod.DefaultPermissivePreambleRatio {
+		t.Errorf("after buildDemodOptions with ratio=0, demod ratio = %d, want library default %d",
+			got, demod.DefaultPermissivePreambleRatio)
+	}
+}
+
 func TestParseConfigOverrides(t *testing.T) {
 	t.Parallel()
 

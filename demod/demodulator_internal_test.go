@@ -714,6 +714,54 @@ func TestSetPermissivePreambleRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSetPermissivePreambleRatioRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	demod := New()
+
+	if got := demod.PermissivePreambleRatio(); got != DefaultPermissivePreambleRatio {
+		t.Errorf("default ratio = %d, want %d", got, DefaultPermissivePreambleRatio)
+	}
+
+	demod.SetPermissivePreambleRatio(5)
+
+	if got := demod.PermissivePreambleRatio(); got != 5 {
+		t.Errorf("ratio after Set(5) = %d, want 5", got)
+	}
+}
+
+func TestSetPermissivePreambleRatioClampsBelowMinimum(t *testing.T) {
+	t.Parallel()
+
+	demod := New()
+	demod.SetPermissivePreambleRatio(0)
+
+	if got := demod.PermissivePreambleRatio(); got != MinPermissivePreambleRatio {
+		t.Errorf("ratio after Set(0) = %d, want clamp to %d", got, MinPermissivePreambleRatio)
+	}
+}
+
+func TestWithPermissivePreambleRatioApplies(t *testing.T) {
+	t.Parallel()
+
+	demod := New(WithPermissivePreambleRatio(7))
+
+	if got := demod.PermissivePreambleRatio(); got != 7 {
+		t.Errorf("ratio after WithPermissivePreambleRatio(7) = %d, want 7", got)
+	}
+}
+
+func TestWithPermissivePreambleRatioClampsBelowMinimum(t *testing.T) {
+	t.Parallel()
+
+	demod := New(WithPermissivePreambleRatio(0))
+
+	if got := demod.PermissivePreambleRatio(); got != MinPermissivePreambleRatio {
+		t.Errorf("ratio after WithPermissivePreambleRatio(0) = %d, want clamp to %d",
+			got, MinPermissivePreambleRatio)
+	}
+}
+
 func TestSetErrorCorrectionRoundTrip(t *testing.T) {
 	t.Parallel()
 

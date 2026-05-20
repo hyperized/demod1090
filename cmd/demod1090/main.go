@@ -55,14 +55,15 @@ type config struct {
 	mixerGainStep      int
 	vgaGainStep        int
 	vgaGainCentiDB     int // alternative to vgaGainStep; -32768 = unset
-	beastOutput        bool
-	decodeOutput       bool
-	probeStats         bool
-	autoGain           bool
-	autoSweep          bool
-	errorCorrection    bool
-	permissivePreamble bool
-	tui                bool
+	beastOutput             bool
+	decodeOutput            bool
+	probeStats              bool
+	autoGain                bool
+	autoSweep               bool
+	errorCorrection         bool
+	permissivePreamble      bool
+	permissivePreambleRatio int
+	tui                     bool
 
 	captureIQPath string
 	replayIQPath  string
@@ -147,6 +148,11 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 		"use a relaxed preamble detector that accepts marginal preambles. "+
 			"Pair with --error-correction; without it the output is dominated by "+
 			"random-CRC noise that downstream filters need to reject.")
+	flagSet.IntVar(&cfg.permissivePreambleRatio, "preamble-ratio", 0,
+		"override the permissive-preamble pulse:gap ratio floor. 0 = use the library "+
+			"default (currently 2). Lower values raise recall and lower precision; on "+
+			"real captures dropping from 3 → 2 roughly triples CRC-clean yield, 2 → 1 "+
+			"doubles it again. Has no effect without --permissive-preamble.")
 	flagSet.BoolVar(&cfg.errorCorrection, "error-correction", false,
 		"enable Mode S single-bit error correction. Recovers DF 11 unsolicited "+
 			"and DF 17/18 frames via AA-extraction; recovers other DFs via an "+
@@ -334,6 +340,14 @@ func validateConfig(cfg config, stderr io.Writer) int {
 		return 2
 	}
 
+	if cfg.permissivePreambleRatio < 0 {
+		_, _ = fmt.Fprintf(stderr,
+			"demod1090: --preamble-ratio must be >= 0 (0 keeps library default), got %d\n",
+			cfg.permissivePreambleRatio)
+
+		return 2
+	}
+
 	return 0
 }
 
@@ -405,7 +419,7 @@ func replayStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int
 // --permissive-preamble). Pulled out so runStream and
 // replayStream stay in sync without copy-paste drift.
 func buildDemodOptions(cfg config) []demod.Option {
-	const maxOpts = 3 // sample rate + correction + permissive
+	const maxOpts = 4 // sample rate + correction + permissive + ratio
 
 	opts := make([]demod.Option, 0, maxOpts)
 	opts = append(opts, demod.WithSampleRate(cfg.sampleRateHz))
@@ -416,6 +430,12 @@ func buildDemodOptions(cfg config) []demod.Option {
 
 	if cfg.permissivePreamble {
 		opts = append(opts, demod.WithPermissivePreamble())
+	}
+
+	if cfg.permissivePreambleRatio > 0 {
+		//nolint:gosec // CLI flag is range-checked in parseConfig.
+		ratio := uint32(cfg.permissivePreambleRatio)
+		opts = append(opts, demod.WithPermissivePreambleRatio(ratio))
 	}
 
 	return opts

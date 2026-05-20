@@ -200,6 +200,67 @@ func TestFindPreamblesPermissiveStillRejectsFlatNoise(t *testing.T) {
 	}
 }
 
+// TestFindPreamblesPermissiveRatioTunableRecallPrecision pins the
+// monotonic recall behaviour: a window with a 3× ratio (pulse 3k
+// vs gap 1k) is rejected at ratio=4, admitted at ratio=2. The
+// admit-on-loosen / reject-on-tighten direction is the contract
+// callers rely on when dialling the knob from the CLI.
+func TestFindPreamblesPermissiveRatioTunableRecallPrecision(t *testing.T) {
+	t.Parallel()
+
+	mag := makePreambleWindow(3_000, 1_000) // 3× pulse:gap ratio
+
+	if hits := FindPreamblesPermissiveRatio(mag, 4); len(hits) != 0 {
+		t.Errorf("ratio=4 hits = %v, want empty (3× pulse:gap below threshold)", hits)
+	}
+
+	if hits := FindPreamblesPermissiveRatio(mag, 2); len(hits) != 1 {
+		t.Errorf("ratio=2 hits = %v, want 1 (3× pulse:gap clears 2× floor)", hits)
+	}
+}
+
+// TestFindPreamblesPermissiveRatioClampsBelowMinimum guards the
+// clamp: ratio=0 would otherwise admit every window
+// (uint16Max > 0 is always true). The clamp to MinPermissivePreambleRatio
+// keeps a sane floor; documented behaviour, not implementation
+// detail.
+func TestFindPreamblesPermissiveRatioClampsBelowMinimum(t *testing.T) {
+	t.Parallel()
+
+	// Pulse < gap — even ratio=1 (the clamp floor) rejects;
+	// passing ratio=0 must also reject because it clamps up.
+	mag := makePreambleWindow(500, 1_000)
+
+	if hits := FindPreamblesPermissiveRatio(mag, 0); len(hits) != 0 {
+		t.Errorf("ratio=0 hits = %v, want empty (clamps to %d, rejects sub-1× window)",
+			hits, MinPermissivePreambleRatio)
+	}
+}
+
+// TestFindPreamblesPermissiveUsesDefaultRatio anchors the default
+// constant by checking the wrapper-vs-explicit equivalence at the
+// documented default. If someone bumps DefaultPermissivePreambleRatio
+// in preamble.go this test still passes — it's the *relationship*
+// that's locked in, not the magnitude.
+func TestFindPreamblesPermissiveUsesDefaultRatio(t *testing.T) {
+	t.Parallel()
+
+	mag := makePreambleWindow(40_000, 1_000)
+
+	wrapper := FindPreamblesPermissive(mag)
+	explicit := FindPreamblesPermissiveRatio(mag, DefaultPermissivePreambleRatio)
+
+	if len(wrapper) != len(explicit) {
+		t.Fatalf("wrapper len=%d, explicit len=%d", len(wrapper), len(explicit))
+	}
+
+	for i := range wrapper {
+		if wrapper[i] != explicit[i] {
+			t.Errorf("hit %d: wrapper=%d, explicit=%d", i, wrapper[i], explicit[i])
+		}
+	}
+}
+
 func TestFindPreamblesSkipsAheadAfterMatch(t *testing.T) {
 	t.Parallel()
 
