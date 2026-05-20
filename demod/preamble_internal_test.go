@@ -1,6 +1,7 @@
 package demod
 
 import (
+	"math/rand/v2"
 	"slices"
 	"testing"
 )
@@ -18,6 +19,37 @@ func makePreambleWindow(highVal, lowVal uint16) []uint16 {
 
 	for _, idx := range preambleLowIdx {
 		window[idx] = lowVal
+	}
+
+	return window
+}
+
+// makeMatchedPreambleWindow returns a magnitude window with the
+// matched-filter template's +1 indices set to pulseVal and -1
+// indices set to gapVal. Boundary samples (weight 0) stay zero —
+// they don't influence the score. Use this for matched-filter
+// tests so the per-sample average maths is predictable
+// (makePreambleWindow leaves several matched-template positions
+// unset, which skews the average).
+//
+// gapVal is parameterised for future per-gap-level fixtures; all
+// current callers pass 1_000 because that gives a comfortable
+// per-sample dynamic range against pulse values in the 500..40k
+// band the tests exercise.
+//
+//nolint:unparam // gapVal is intentionally a parameter — tests added later will vary it.
+func makeMatchedPreambleWindow(pulseVal, gapVal uint16) []uint16 {
+	window := make([]uint16, preambleWindow)
+
+	for idx, weight := range preambleMatchedTemplate {
+		switch weight {
+		case +1:
+			window[idx] = pulseVal
+		case -1:
+			window[idx] = gapVal
+		default:
+			// boundary samples (weight 0) left at zero
+		}
 	}
 
 	return window
@@ -237,6 +269,225 @@ func TestFindPreamblesPermissiveRatioClampsBelowMinimum(t *testing.T) {
 	}
 }
 
+// TestFindPreamblesMatchedDetectsCleanPreamble pins the baseline:
+// any window strict / permissive accept must also be admissible by
+// the matched-filter detector. A regression here would mean the
+// matched filter is throwing away textbook-clean preambles.
+func TestFindPreamblesMatchedDetectsCleanPreamble(t *testing.T) {
+	t.Parallel()
+
+	mag := makeMatchedPreambleWindow(40_000, 1_000)
+
+	if hits := FindPreamblesMatched(mag); len(hits) != 1 || hits[0] != 0 {
+		t.Errorf("hits = %v, want [0] (clean preamble must admit at offset 0)", hits)
+	}
+}
+
+// TestFindPreamblesMatchedRejectsFlatNoise locks in the gapSum==0
+// fast-path AND the "average pulse > average gap × ratio" floor.
+// A flat magnitude window has equal pulse and gap averages — the
+// floor rejects.
+func TestFindPreamblesMatchedRejectsFlatNoise(t *testing.T) {
+	t.Parallel()
+
+	flat := make([]uint16, preambleWindow*4)
+	for idx := range flat {
+		flat[idx] = 5_000
+	}
+
+	if hits := FindPreamblesMatched(flat); len(hits) != 0 {
+		t.Errorf("hits = %v, want empty (flat magnitude must not match)", hits)
+	}
+}
+
+// TestFindPreamblesMatchedSurvivesWeakPulse is the core matched-
+// filter advantage over the zone detector. Dimming one pulse zone
+// to 1× gap level breaks the zone detector's min-pulse > ratio ×
+// max-gap floor; the matched filter aggregates across the *other*
+// pulses' strong evidence and still admits the preamble. This
+// test would fail on FindPreamblesPermissive — that's the point.
+func TestFindPreamblesMatchedSurvivesWeakPulse(t *testing.T) {
+	t.Parallel()
+
+	mag := makeMatchedPreambleWindow(40_000, 1_000)
+	mag[3] = 800 // pulse 2 nominal — below gap level
+	mag[4] = 800 // pulse 2 drift — also below
+
+	if hits := FindPreamblesPermissive(mag); len(hits) != 0 {
+		t.Errorf("permissive (control) admitted weak-pulse window: %v (zone detector should reject)", hits)
+	}
+
+	if hits := FindPreamblesMatched(mag); len(hits) != 1 || hits[0] != 0 {
+		t.Errorf("matched hits = %v, want [0] (3 strong pulses must outweigh 1 weak pulse on average)", hits)
+	}
+}
+
+// TestFindPreamblesMatchedRatioTunable mirrors the permissive
+// ratio test for the matched filter: ratio=4 rejects what ratio=2
+// admits when the per-sample average is between the two.
+func TestFindPreamblesMatchedRatioTunable(t *testing.T) {
+	t.Parallel()
+
+	// pulse_avg = 3000, gap_avg = 1000 → 3× per-sample average.
+	// ratio=4 rejects (need > 4× average gap); ratio=2 admits.
+	mag := makeMatchedPreambleWindow(3_000, 1_000)
+
+	if hits := FindPreamblesMatchedRatio(mag, 4); len(hits) != 0 {
+		t.Errorf("ratio=4 hits = %v, want empty (3× average below 4× floor)", hits)
+	}
+
+	if hits := FindPreamblesMatchedRatio(mag, 2); len(hits) != 1 {
+		t.Errorf("ratio=2 hits = %v, want 1 (3× average clears 2× floor)", hits)
+	}
+}
+
+// TestFindPreamblesMatchedRatioClampsBelowMinimum guards the
+// MinMatchedPreambleRatio clamp.
+func TestFindPreamblesMatchedRatioClampsBelowMinimum(t *testing.T) {
+	t.Parallel()
+
+	// pulse_avg = 500, gap_avg = 1000 → pulse < gap.
+	// Even ratio=1 (clamp floor) rejects (500 not > 1000 × 1);
+	// passing ratio=0 must also reject because it clamps up.
+	mag := makeMatchedPreambleWindow(500, 1_000)
+
+	if hits := FindPreamblesMatchedRatio(mag, 0); len(hits) != 0 {
+		t.Errorf("ratio=0 hits = %v, want empty (clamps to %d, rejects sub-1× window)",
+			hits, MinMatchedPreambleRatio)
+	}
+}
+
+// TestFindPreamblesMatchedSkipsAfterMatch confirms the
+// scan-and-skip behaviour: a clean preamble plus trailing zeros
+// emits exactly one hit (the post-match skip suppresses any
+// secondary lobes from pulses 9..12 sliding into the template's
+// later positions).
+func TestFindPreamblesMatchedSkipsAfterMatch(t *testing.T) {
+	t.Parallel()
+
+	const trailingZeros = 10
+
+	mag := makeMatchedPreambleWindow(40_000, 1_000)
+	mag = append(mag, make([]uint16, trailingZeros)...)
+
+	hits := FindPreamblesMatched(mag)
+	if len(hits) != 1 || hits[0] != 0 {
+		t.Errorf("hits = %v, want [0] (one hit at the preamble start)", hits)
+	}
+}
+
+// TestFindPreamblesMatchedLocatesEmbeddedPreamble confirms the
+// detector finds preambles at non-zero offsets. The scan-and-
+// skip emit position can be one sample before the true preamble
+// start because the matched filter's first passing window is
+// the one where the later pulses (template positions 11..12)
+// begin overlapping the real pulse energy. The downstream
+// 6-phase decoder's ±1-sample tolerance absorbs that bias, so
+// the test accepts any hit within preambleHitTolerance of the
+// real start.
+func TestFindPreamblesMatchedLocatesEmbeddedPreamble(t *testing.T) {
+	t.Parallel()
+
+	const (
+		offset               = 37
+		preambleHitTolerance = 1
+	)
+
+	mag := make([]uint16, 200)
+	source := makeMatchedPreambleWindow(40_000, 1_000)
+	copy(mag[offset:], source)
+
+	hits := FindPreamblesMatched(mag)
+
+	matched := false
+
+	for _, hit := range hits {
+		delta := hit - offset
+		if delta < 0 {
+			delta = -delta
+		}
+
+		if delta <= preambleHitTolerance {
+			matched = true
+
+			break
+		}
+	}
+
+	if !matched {
+		t.Errorf("hits = %v, none within ±%d of expected offset %d", hits, preambleHitTolerance, offset)
+	}
+}
+
+// TestFindPreamblesMatchedSeparatesDistantPreambles confirms two
+// separated preambles yield two hits — gap >= preambleWindow
+// puts the second preamble outside the first's post-match skip
+// window.
+func TestFindPreamblesMatchedSeparatesDistantPreambles(t *testing.T) {
+	t.Parallel()
+
+	const gap = preambleWindow * 4
+
+	first := makeMatchedPreambleWindow(40_000, 1_000)
+	second := makeMatchedPreambleWindow(40_000, 1_000)
+
+	mag := make([]uint16, 0, preambleWindow+gap+preambleWindow)
+	mag = append(mag, first...)
+	mag = append(mag, make([]uint16, gap)...)
+	mag = append(mag, second...)
+
+	hits := FindPreamblesMatched(mag)
+	if len(hits) < 2 {
+		t.Fatalf("hits = %v, want at least 2 (one per preamble)", hits)
+	}
+
+	// First preamble at offset 0 — pulse positions 0..1 are
+	// already pulse-loud, so the scanner emits at exactly 0.
+	if hits[0] != 0 {
+		t.Errorf("first hit = %d, want 0", hits[0])
+	}
+
+	// Second preamble at offset preambleWindow+gap — the matched
+	// filter's first passing window can be 1 sample before the
+	// true start; accept either.
+	const expectedSecond = preambleWindow + gap
+
+	found := false
+
+	for _, hit := range hits {
+		if hit == expectedSecond || hit == expectedSecond-1 {
+			found = true
+
+			break
+		}
+	}
+
+	if !found {
+		t.Errorf("no hit within 1 sample of expected second preamble at %d; hits = %v", expectedSecond, hits)
+	}
+}
+
+// TestFindPreamblesMatchedUsesDefaultRatio anchors the wrapper
+// vs explicit-ratio equivalence at the documented default.
+func TestFindPreamblesMatchedUsesDefaultRatio(t *testing.T) {
+	t.Parallel()
+
+	mag := makeMatchedPreambleWindow(40_000, 1_000)
+
+	wrapper := FindPreamblesMatched(mag)
+	explicit := FindPreamblesMatchedRatio(mag, DefaultMatchedPreambleRatio)
+
+	if len(wrapper) != len(explicit) {
+		t.Fatalf("wrapper len=%d, explicit len=%d", len(wrapper), len(explicit))
+	}
+
+	for i := range wrapper {
+		if wrapper[i] != explicit[i] {
+			t.Errorf("hit %d: wrapper=%d, explicit=%d", i, wrapper[i], explicit[i])
+		}
+	}
+}
+
 // TestFindPreamblesPermissiveUsesDefaultRatio anchors the default
 // constant by checking the wrapper-vs-explicit equivalence at the
 // documented default. If someone bumps DefaultPermissivePreambleRatio
@@ -280,4 +531,207 @@ func TestFindPreamblesSkipsAheadAfterMatch(t *testing.T) {
 	if len(hits) != 2 {
 		t.Errorf("hits = %v, want exactly 2 (one per preamble, no double-count)", hits)
 	}
+}
+
+// Benchmark fixtures
+// ==================
+//
+// The preamble scanner is the demodulator's per-sample hot loop:
+// at 2.4 MS/s every µs of detector work translates to 2.4 µs of
+// realtime budget consumed. These benchmarks measure ns/op for
+// the three detectors against fixtures that exercise the
+// different fast-paths:
+//
+//   - flat zeros: pure cold-cache pulse-vs-gap arithmetic with
+//     no admits. Lower bound on per-sample work.
+//   - uniform noise: realistic "no signal" common case — almost
+//     every sample window is evaluated and rejected.
+//   - sparse preambles in noise: mix of admits and rejects;
+//     exercises post-peak suppression and the in-run state
+//     machine.
+
+// benchmarkSamples is the buffer size every preamble benchmark
+// scans. 1 MiB = ~437 ms of IQ at 2.4 MS/s — big enough that
+// per-call setup is amortised across many sample scans, small
+// enough that the buffer stays in L2/L3 for a Pi 4.
+const benchmarkSamples = 1 << 20
+
+func makeBenchmarkFlat(b *testing.B) []uint16 {
+	b.Helper()
+
+	return make([]uint16, benchmarkSamples)
+}
+
+func makeBenchmarkNoise(b *testing.B) []uint16 {
+	b.Helper()
+
+	//nolint:gosec // determinism is the point here — same seed → same fixture across runs.
+	rng := rand.New(rand.NewPCG(0xC0FFEE, 0xBADC0DE))
+	mag := make([]uint16, benchmarkSamples)
+
+	for idx := range mag {
+		// Uniform-ish noise around a mid-range magnitude. Real
+		// noise from an RTL-SDR is closer to Rayleigh-distributed
+		// magnitude, but uniform is good enough to exercise the
+		// pulse/gap arithmetic and the threshold branch.
+		//nolint:gosec // UintN(2000) returns values < 2000, well within uint16.
+		mag[idx] = uint16(rng.UintN(2000)) + 500
+	}
+
+	return mag
+}
+
+func makeBenchmarkPreamblesInNoise(b *testing.B) []uint16 {
+	b.Helper()
+
+	mag := makeBenchmarkNoise(b)
+
+	// Splice ~40 preambles into the noise — roughly the density
+	// of real ADS-B traffic at a moderate-activity site. Spacing
+	// is randomised so the in-run state machine and post-peak
+	// suppression both get exercised.
+	//nolint:gosec
+	rng := rand.New(rand.NewPCG(0xDEC0DE, 0x1090))
+
+	const preambleCount = 40
+
+	for range preambleCount {
+		offset := rng.IntN(benchmarkSamples - preambleWindow*2)
+
+		for idx, weight := range preambleMatchedTemplate {
+			switch weight {
+			case +1:
+				mag[offset+idx] = 40_000
+			case -1:
+				mag[offset+idx] = 1_000
+			default:
+				// boundary samples left at their noise value.
+			}
+		}
+	}
+
+	return mag
+}
+
+// BenchmarkFindPreamblesStrictFlat measures the strict detector
+// on a flat-zero buffer — the floor: pulse/gap arithmetic with
+// every window rejected on minHigh ≤ maxLow.
+func BenchmarkFindPreamblesStrictFlat(b *testing.B) {
+	mag := makeBenchmarkFlat(b)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(mag) * 2))
+
+	for b.Loop() {
+		_ = FindPreambles(mag)
+	}
+}
+
+// BenchmarkFindPreamblesStrictNoise measures the strict detector
+// on uniform noise — exercises the average-ratio veto path.
+func BenchmarkFindPreamblesStrictNoise(b *testing.B) {
+	mag := makeBenchmarkNoise(b)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(mag) * 2))
+
+	for b.Loop() {
+		_ = FindPreambles(mag)
+	}
+}
+
+// BenchmarkFindPreamblesStrictWithPreambles measures the strict
+// detector on noise + spliced preambles. Hit count reported as a
+// custom metric so regressions in recall are visible too.
+func BenchmarkFindPreamblesStrictWithPreambles(b *testing.B) {
+	mag := makeBenchmarkPreamblesInNoise(b)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(mag) * 2))
+
+	var hits int
+	for b.Loop() {
+		hits = len(FindPreambles(mag))
+	}
+
+	b.ReportMetric(float64(hits), "hits")
+}
+
+// BenchmarkFindPreamblesPermissiveFlat — zone-based detector on
+// flat zeros. The gapSum == 0 fast-path should make this
+// substantially faster than the noise case.
+func BenchmarkFindPreamblesPermissiveFlat(b *testing.B) {
+	mag := makeBenchmarkFlat(b)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(mag) * 2))
+
+	for b.Loop() {
+		_ = FindPreamblesPermissive(mag)
+	}
+}
+
+// BenchmarkFindPreamblesPermissiveNoise — zone-based detector on
+// realistic noise. Most windows fail the per-pulse-zone floor.
+func BenchmarkFindPreamblesPermissiveNoise(b *testing.B) {
+	mag := makeBenchmarkNoise(b)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(mag) * 2))
+
+	for b.Loop() {
+		_ = FindPreamblesPermissive(mag)
+	}
+}
+
+// BenchmarkFindPreamblesPermissiveWithPreambles — zone-based
+// detector on noise + spliced preambles.
+func BenchmarkFindPreamblesPermissiveWithPreambles(b *testing.B) {
+	mag := makeBenchmarkPreamblesInNoise(b)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(mag) * 2))
+
+	var hits int
+	for b.Loop() {
+		hits = len(FindPreamblesPermissive(mag))
+	}
+
+	b.ReportMetric(float64(hits), "hits")
+}
+
+// BenchmarkFindPreamblesMatchedFlat — matched filter on flat
+// zeros. Tests the gapSum == 0 short-circuit on the streaming
+// peak detector path.
+func BenchmarkFindPreamblesMatchedFlat(b *testing.B) {
+	mag := makeBenchmarkFlat(b)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(mag) * 2))
+
+	for b.Loop() {
+		_ = FindPreamblesMatched(mag)
+	}
+}
+
+// BenchmarkFindPreamblesMatchedNoise — matched filter on
+// realistic noise. Most windows score below the ratio floor;
+// in-run state stays out of the run-management code path.
+func BenchmarkFindPreamblesMatchedNoise(b *testing.B) {
+	mag := makeBenchmarkNoise(b)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(mag) * 2))
+
+	for b.Loop() {
+		_ = FindPreamblesMatched(mag)
+	}
+}
+
+// BenchmarkFindPreamblesMatchedWithPreambles — matched filter on
+// noise + preambles. Exercises the streaming peak detector's
+// passing-run state machine plus post-peak skip suppression.
+func BenchmarkFindPreamblesMatchedWithPreambles(b *testing.B) {
+	mag := makeBenchmarkPreamblesInNoise(b)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(mag) * 2))
+
+	var hits int
+	for b.Loop() {
+		hits = len(FindPreamblesMatched(mag))
+	}
+
+	b.ReportMetric(float64(hits), "hits")
 }

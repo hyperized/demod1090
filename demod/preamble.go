@@ -86,7 +86,57 @@ const (
 	// always holds), turning the detector into "any sample window
 	// is a preamble" — useless for downstream consumers.
 	MinPermissivePreambleRatio uint32 = 1
+
+	// DefaultMatchedPreambleRatio is the default pulse-mean:gap-
+	// mean ratio for the matched-filter detector. Operating on the
+	// average across all pulse / all gap samples aggregates evidence
+	// across the four pulses, so a real preamble's score holds up
+	// even when one pulse is weak — unlike the zone-based detector,
+	// which fails the floor as soon as any single pulse zone dips.
+	DefaultMatchedPreambleRatio uint32 = 2
+
+	// MinMatchedPreambleRatio is the floor for the matched-filter
+	// detector — same rationale as MinPermissivePreambleRatio.
+	MinMatchedPreambleRatio uint32 = 1
+
+	// matchedPulseSamples is the count of +1 weights in
+	// preambleMatchedTemplate. Hoisted so the cross-multiplied
+	// average comparison stays branch-free in the hot path.
+	matchedPulseSamples = 8
+
+	// matchedGapSamples is the count of -1 weights in
+	// preambleMatchedTemplate.
+	matchedGapSamples = 9
 )
+
+// preambleMatchedTemplate is the matched-filter coefficient
+// vector for the 1090 MHz Mode S preamble at 2.4 MS/s.
+//
+//	+1 at sample positions expected to contain pulse energy
+//	-1 at sample positions guaranteed to be in a gap
+//	 0 at boundary samples where pulse energy can bleed into a
+//	   neighbouring gap sample (the detector should not punish a
+//	   real preamble whose energy spreads into 2 or 8 because of
+//	   sub-sample alignment)
+//
+// Pulse positions: 0, 1 (pulse 1); 3, 4 (pulse 2); 9, 10
+// (pulse 3); 11, 12 (pulse 4) → 8 samples.
+//
+// Gap positions: 5, 6, 7 (gap A between pulses 2 and 3); 13–18
+// (gap B after pulse 4) → 9 samples.
+//
+// Boundary positions: 2 (pulse 1 / gap A); 8 (gap A / pulse 3);
+// 19 (gap B / data) → 3 samples, weight 0.
+//
+//nolint:gochecknoglobals // immutable filter coefficients; built at compile time.
+var preambleMatchedTemplate = [preambleWindow]int8{
+	+1, +1, 0,
+	+1, +1, -1, -1, -1,
+	0,
+	+1, +1, +1, +1,
+	-1, -1, -1, -1, -1, -1,
+	0,
+}
 
 // preambleHighIdx and preambleLowIdx index into the magnitude
 // window starting at a candidate offset. They're hoisted to
@@ -225,32 +275,100 @@ func matchesPreambleStrict(mag []uint16, offset int) bool {
 	return avgHigh > avgLow*preambleHighLowRatio
 }
 
-// matchesPreambleZones is the zone-based detector used by
-// FindPreamblesPermissive. At 2.4 MS/s every preamble pulse spans
-// 1.2 samples; depending on the sub-sample alignment of the true
-// preamble start (any value in [0, 1) sample), each pulse's energy
-// peak shifts between two adjacent integer samples. Point-sample
-// matching at the nominal positions {0, 1, 3, 9, 11} catches only
-// preambles whose sub-sample alignment is near zero — a small
-// fraction of those a real receiver sees.
-//
-// Zones absorb the drift:
+// Zone-based detector geometry, used by FindPreamblesPermissive:
 //
 //	pulse 1 zone — samples 0..1   (always covers pulse 1 energy)
 //	pulse 2 zone — samples 3..4   (pulse 2 sits in 3 or 4 depending on f)
 //	pulse 3 zone — samples 9..10  (pulse 3 sits in 9 or 10)
 //	pulse 4 zone — samples 11..12 (pulse 4 sits in 11 or 12)
 //
-//	gap zone A — samples 5..7   (always gap, away from pulse 2 / pulse 3 edges)
-//	gap zone B — samples 13..18 (post-preamble silence, always gap)
+//	gap zone A — samples 5..7   (always gap)
+//	gap zone B — samples 13..18 (post-preamble silence)
 //
 // Each pulse zone's strongest sample must beat both gap zones'
-// strongest samples by zonePreambleRatio. The pulse-to-pulse
-// monotonicity around the gap-2-3 zone (every pulse-zone max
-// strictly above every gap-zone max) approximates dump1090's
-// "high-low-high-low" structural test while remaining tolerant
-// of which integer sample inside each zone holds the energy.
+// strongest samples by zonePreambleRatio. Pulse-to-pulse
+// monotonicity around the gap-2-3 zone approximates dump1090's
+// "high-low-high-low" structural test while tolerating which
+// integer sample inside each zone holds the energy.
+
+// FindPreamblesMatched is the magnitude-domain matched-filter
+// detector — provably optimal for a known signal in additive
+// Gaussian noise (Neyman-Pearson). It aggregates evidence across
+// all four pulses instead of vetoing on the weakest one, so a
+// real preamble with one sub-threshold pulse still admits if the
+// other three are loud enough to carry the average.
 //
+// Uses DefaultMatchedPreambleRatio. See FindPreamblesMatchedRatio
+// for an explicit-ratio variant.
+func FindPreamblesMatched(mag []uint16) []int {
+	return FindPreamblesMatchedRatio(mag, DefaultMatchedPreambleRatio)
+}
+
+// FindPreamblesMatchedRatio is FindPreamblesMatched with an
+// explicit pulse-mean:gap-mean ratio threshold. Ratios below
+// MinMatchedPreambleRatio are clamped up. The detector treats
+// the configured ratio as a minimum: a sample window is admitted
+// iff (sum of pulse samples) / (count of pulse samples) >
+// (sum of gap samples) / (count of gap samples) × ratio.
+//
+// Note the difference from FindPreamblesPermissiveRatio: this
+// detector compares per-sample MEANS, not per-zone min/max.
+// Aggregating means is sensitive to *total* pulse energy versus
+// total gap energy — which is the information-theoretically
+// correct quantity for detection in noise.
+//
+// Uses the shared scan-and-skip scanner: emit at the first
+// passing offset in each window, then skip preambleWindow
+// samples before resuming. The downstream multi-phase decoder's
+// sub-sample tolerance (±1 sample around the preamble offset)
+// pairs naturally with the run-START emit position; emitting at
+// the score peak deeper into the run measurably regresses recall
+// because the phase decoder cannot reach backward far enough
+// to align with the true bit-zero.
+func FindPreamblesMatchedRatio(mag []uint16, ratio uint32) []int {
+	if ratio < MinMatchedPreambleRatio {
+		ratio = MinMatchedPreambleRatio
+	}
+
+	return scanForPreambles(mag, func(window []uint16, offset int) bool {
+		return matchesPreambleMatchedRatio(window, offset, ratio)
+	})
+}
+
+// matchesPreambleMatchedRatio computes the matched-filter score
+// at offset and tests the per-sample-average ratio. Avoids
+// division: pulse_avg > gap_avg × ratio is rewritten as
+// pulse_sum × gap_count > gap_sum × pulse_count × ratio.
+//
+// gapSum == 0 (flat-zero window) is rejected outright — the
+// average-vs-average test would otherwise admit it as pulse_avg
+// trivially exceeds zero.
+//
+//nolint:mnd // hot-path coefficients are explained in preambleMatchedTemplate.
+func matchesPreambleMatchedRatio(mag []uint16, offset int, ratio uint32) bool {
+	window := mag[offset : offset+preambleWindow]
+
+	var pulseSum, gapSum uint64
+
+	for idx, weight := range preambleMatchedTemplate {
+		switch weight {
+		case +1:
+			pulseSum += uint64(window[idx])
+		case -1:
+			gapSum += uint64(window[idx])
+		default:
+			// weight 0: boundary sample — energy here is allowed but
+			// not counted. Falling through is intentional.
+		}
+	}
+
+	if gapSum == 0 {
+		return false
+	}
+
+	return pulseSum*matchedGapSamples > gapSum*matchedPulseSamples*uint64(ratio)
+}
+
 // matchesPreambleZonesRatio is the zone-based hot-path
 // arithmetic parameterised by the pulse:gap ratio floor. Pulled
 // out as a named function so FindPreamblesPermissiveRatio and

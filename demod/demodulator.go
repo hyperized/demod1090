@@ -117,6 +117,32 @@ func WithPermissivePreambleRatio(ratio uint32) Option {
 	return func(d *Demodulator) { d.permissivePreambleRatio.Store(ratio) }
 }
 
+// WithMatchedPreamble switches the preamble detector to the
+// magnitude-domain matched filter. Aggregates evidence across
+// all four pulses instead of vetoing on the weakest pulse zone
+// (the permissive detector's failure mode). Overrides
+// WithPermissivePreamble when both are set: matched filter takes
+// priority because it's the more sensitive detector.
+//
+// Pair with WithErrorCorrection: the matched filter admits more
+// marginal preambles than the zone detector, raising the share
+// of frames that arrive with a recoverable single-bit error
+// rather than a clean CRC.
+func WithMatchedPreamble() Option {
+	return func(d *Demodulator) { d.matchedPreamble.Store(true) }
+}
+
+// WithMatchedPreambleRatio sets the per-sample-average pulse:gap
+// ratio for the matched-filter detector. Same clamp behaviour as
+// WithPermissivePreambleRatio.
+func WithMatchedPreambleRatio(ratio uint32) Option {
+	if ratio < MinMatchedPreambleRatio {
+		ratio = MinMatchedPreambleRatio
+	}
+
+	return func(d *Demodulator) { d.matchedPreambleRatio.Store(ratio) }
+}
+
 // WithErrorCorrection enables single-bit Mode S error correction
 // inside Process. When a decoded frame has a non-zero CRC residual,
 // the demod runs the syndrome-table lookup from CorrectSingleBitError
@@ -171,6 +197,34 @@ func (d *Demodulator) SetPermissivePreambleRatio(ratio uint32) {
 // Reads are atomic.
 func (d *Demodulator) PermissivePreambleRatio() uint32 {
 	return d.permissivePreambleRatio.Load()
+}
+
+// SetMatchedPreamble flips the matched-filter toggle at runtime.
+// Same atomic-safe contract as SetPermissivePreamble.
+func (d *Demodulator) SetMatchedPreamble(enable bool) {
+	d.matchedPreamble.Store(enable)
+}
+
+// MatchedPreamble reports whether the matched-filter detector
+// is active. Reads are atomic.
+func (d *Demodulator) MatchedPreamble() bool {
+	return d.matchedPreamble.Load()
+}
+
+// SetMatchedPreambleRatio updates the matched-filter ratio at
+// runtime. Clamps to MinMatchedPreambleRatio on under-flow.
+func (d *Demodulator) SetMatchedPreambleRatio(ratio uint32) {
+	if ratio < MinMatchedPreambleRatio {
+		ratio = MinMatchedPreambleRatio
+	}
+
+	d.matchedPreambleRatio.Store(ratio)
+}
+
+// MatchedPreambleRatio reports the current matched-filter ratio.
+// Reads are atomic.
+func (d *Demodulator) MatchedPreambleRatio() uint32 {
+	return d.matchedPreambleRatio.Load()
 }
 
 // SetErrorCorrection flips the single-bit error-correction
@@ -233,6 +287,8 @@ type Demodulator struct {
 	errorCorrection         atomic.Bool
 	permissivePreamble      atomic.Bool
 	permissivePreambleRatio atomic.Uint32
+	matchedPreamble         atomic.Bool
+	matchedPreambleRatio    atomic.Uint32
 	preambleCandidates      atomic.Uint64
 	icaos                   *icaoCache
 }
@@ -247,6 +303,7 @@ func New(opts ...Option) *Demodulator {
 		icaos:        newICAOCache(icaoCacheCapacity),
 	}
 	demod.permissivePreambleRatio.Store(DefaultPermissivePreambleRatio)
+	demod.matchedPreambleRatio.Store(DefaultMatchedPreambleRatio)
 
 	for _, opt := range opts {
 		opt(demod)
@@ -300,9 +357,13 @@ func (d *Demodulator) Process(samples []byte) []Frame {
 // preamble detector based on the demodulator's configuration.
 func (d *Demodulator) findPreambleOffsets(mag []uint16) []int {
 	var offsets []int
-	if d.permissivePreamble.Load() {
+
+	switch {
+	case d.matchedPreamble.Load():
+		offsets = FindPreamblesMatchedRatio(mag, d.matchedPreambleRatio.Load())
+	case d.permissivePreamble.Load():
 		offsets = FindPreamblesPermissiveRatio(mag, d.permissivePreambleRatio.Load())
-	} else {
+	default:
 		offsets = FindPreambles(mag)
 	}
 

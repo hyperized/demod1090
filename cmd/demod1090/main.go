@@ -46,15 +46,15 @@ const gainStageFlagAGC = -1
 // keeps run() tractable and lets parseConfig be tested in
 // isolation without spinning up a flag parser per test case.
 type config struct {
-	showVersion        bool
-	centerFreqHz       uint32
-	sampleRateHz       uint32
-	deviceIndex        int
-	gainTenthsDB       int
-	lnaGainStep        int // -1 = inherit from --gain / AGC
-	mixerGainStep      int
-	vgaGainStep        int
-	vgaGainCentiDB     int // alternative to vgaGainStep; -32768 = unset
+	showVersion             bool
+	centerFreqHz            uint32
+	sampleRateHz            uint32
+	deviceIndex             int
+	gainTenthsDB            int
+	lnaGainStep             int // -1 = inherit from --gain / AGC
+	mixerGainStep           int
+	vgaGainStep             int
+	vgaGainCentiDB          int // alternative to vgaGainStep; -32768 = unset
 	beastOutput             bool
 	decodeOutput            bool
 	probeStats              bool
@@ -63,6 +63,8 @@ type config struct {
 	errorCorrection         bool
 	permissivePreamble      bool
 	permissivePreambleRatio int
+	matchedPreamble         bool
+	matchedPreambleRatio    int
 	tui                     bool
 
 	captureIQPath string
@@ -144,15 +146,7 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 		"replay raw IQ from this file instead of opening a USB device. Lets the demod "+
 			"options be A/B-tested against an identical input. Pair with --sample-rate "+
 			"matching the capture's rate. Mutually exclusive with --capture-iq.")
-	flagSet.BoolVar(&cfg.permissivePreamble, "permissive-preamble", false,
-		"use a relaxed preamble detector that accepts marginal preambles. "+
-			"Pair with --error-correction; without it the output is dominated by "+
-			"random-CRC noise that downstream filters need to reject.")
-	flagSet.IntVar(&cfg.permissivePreambleRatio, "preamble-ratio", 0,
-		"override the permissive-preamble pulse:gap ratio floor. 0 = use the library "+
-			"default (currently 2). Lower values raise recall and lower precision; on "+
-			"real captures dropping from 3 → 2 roughly triples CRC-clean yield, 2 → 1 "+
-			"doubles it again. Has no effect without --permissive-preamble.")
+	registerPreambleFlags(flagSet, &cfg)
 	flagSet.BoolVar(&cfg.errorCorrection, "error-correction", false,
 		"enable Mode S single-bit error correction. Recovers DF 11 unsolicited "+
 			"and DF 17/18 frames via AA-extraction; recovers other DFs via an "+
@@ -302,6 +296,53 @@ func filterOptions(cfg config) []rtl2832u.Option {
 // run is the real entry point — main() just calls os.Exit(run(...))
 // so tests can drive it with their own argv and capture stdout/
 // stderr without forking a subprocess.
+// registerPreambleFlags wires the preamble-detector CLI flags. Pulled
+// out of parseConfig so adding new detector variants (or per-detector
+// tunables) does not keep pushing parseConfig past revive's line budget.
+func registerPreambleFlags(flagSet *flag.FlagSet, cfg *config) {
+	flagSet.BoolVar(&cfg.permissivePreamble, "permissive-preamble", false,
+		"use a relaxed preamble detector that accepts marginal preambles. "+
+			"Pair with --error-correction; without it the output is dominated by "+
+			"random-CRC noise that downstream filters need to reject.")
+	flagSet.IntVar(&cfg.permissivePreambleRatio, "preamble-ratio", 0,
+		"override the permissive-preamble pulse:gap ratio floor. 0 = use the library "+
+			"default (currently 2). Lower values raise recall and lower precision; on "+
+			"real captures dropping from 3 → 2 roughly triples CRC-clean yield, 2 → 1 "+
+			"doubles it again. Has no effect without --permissive-preamble.")
+	flagSet.BoolVar(&cfg.matchedPreamble, "matched-preamble", false,
+		"use the magnitude-domain matched-filter preamble detector (Neyman-Pearson "+
+			"optimal for a known signal in Gaussian noise). Aggregates evidence "+
+			"across all four pulses instead of vetoing on the weakest pulse zone "+
+			"the way --permissive-preamble does. Overrides --permissive-preamble "+
+			"when both are set. Pair with --error-correction.")
+	flagSet.IntVar(&cfg.matchedPreambleRatio, "matched-preamble-ratio", 0,
+		"override the matched-filter per-sample-average pulse:gap ratio. 0 = use the "+
+			"library default (currently 2). Has no effect without --matched-preamble.")
+}
+
+// validatePreambleRatios checks the numeric preamble-ratio flags.
+// Extracted from validateConfig so each detector knob keeps its own
+// diagnostic without growing the parent function's cyclomatic count.
+func validatePreambleRatios(cfg config, stderr io.Writer) int {
+	if cfg.permissivePreambleRatio < 0 {
+		_, _ = fmt.Fprintf(stderr,
+			"demod1090: --preamble-ratio must be >= 0 (0 keeps library default), got %d\n",
+			cfg.permissivePreambleRatio)
+
+		return 2
+	}
+
+	if cfg.matchedPreambleRatio < 0 {
+		_, _ = fmt.Fprintf(stderr,
+			"demod1090: --matched-preamble-ratio must be >= 0 (0 keeps library default), got %d\n",
+			cfg.matchedPreambleRatio)
+
+		return 2
+	}
+
+	return 0
+}
+
 // validateConfig enforces the mutual-exclusion rules across
 // the cfg's flags. Returns 0 when the combination is legal,
 // otherwise writes a one-line diagnostic to stderr and returns
@@ -340,12 +381,8 @@ func validateConfig(cfg config, stderr io.Writer) int {
 		return 2
 	}
 
-	if cfg.permissivePreambleRatio < 0 {
-		_, _ = fmt.Fprintf(stderr,
-			"demod1090: --preamble-ratio must be >= 0 (0 keeps library default), got %d\n",
-			cfg.permissivePreambleRatio)
-
-		return 2
+	if code := validatePreambleRatios(cfg, stderr); code != 0 {
+		return code
 	}
 
 	return 0
@@ -419,7 +456,7 @@ func replayStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int
 // --permissive-preamble). Pulled out so runStream and
 // replayStream stay in sync without copy-paste drift.
 func buildDemodOptions(cfg config) []demod.Option {
-	const maxOpts = 4 // sample rate + correction + permissive + ratio
+	const maxOpts = 6 // rate + correction + permissive + permissive-ratio + matched + matched-ratio
 
 	opts := make([]demod.Option, 0, maxOpts)
 	opts = append(opts, demod.WithSampleRate(cfg.sampleRateHz))
@@ -436,6 +473,16 @@ func buildDemodOptions(cfg config) []demod.Option {
 		//nolint:gosec // CLI flag is range-checked in parseConfig.
 		ratio := uint32(cfg.permissivePreambleRatio)
 		opts = append(opts, demod.WithPermissivePreambleRatio(ratio))
+	}
+
+	if cfg.matchedPreamble {
+		opts = append(opts, demod.WithMatchedPreamble())
+	}
+
+	if cfg.matchedPreambleRatio > 0 {
+		//nolint:gosec // CLI flag is range-checked in parseConfig.
+		ratio := uint32(cfg.matchedPreambleRatio)
+		opts = append(opts, demod.WithMatchedPreambleRatio(ratio))
 	}
 
 	return opts

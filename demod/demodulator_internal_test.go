@@ -762,6 +762,80 @@ func TestWithPermissivePreambleRatioClampsBelowMinimum(t *testing.T) {
 	}
 }
 
+func TestSetMatchedPreambleRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	demod := New()
+
+	if demod.MatchedPreamble() {
+		t.Error("default matched-preamble should be false")
+	}
+
+	demod.SetMatchedPreamble(true)
+
+	if !demod.MatchedPreamble() {
+		t.Error("MatchedPreamble after Set(true) returned false")
+	}
+}
+
+func TestSetMatchedPreambleRatioRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	demod := New()
+
+	if got := demod.MatchedPreambleRatio(); got != DefaultMatchedPreambleRatio {
+		t.Errorf("default matched ratio = %d, want %d", got, DefaultMatchedPreambleRatio)
+	}
+
+	demod.SetMatchedPreambleRatio(5)
+
+	if got := demod.MatchedPreambleRatio(); got != 5 {
+		t.Errorf("ratio after Set(5) = %d, want 5", got)
+	}
+}
+
+func TestSetMatchedPreambleRatioClampsBelowMinimum(t *testing.T) {
+	t.Parallel()
+
+	demod := New()
+	demod.SetMatchedPreambleRatio(0)
+
+	if got := demod.MatchedPreambleRatio(); got != MinMatchedPreambleRatio {
+		t.Errorf("ratio after Set(0) = %d, want clamp to %d", got, MinMatchedPreambleRatio)
+	}
+}
+
+func TestWithMatchedPreambleApplies(t *testing.T) {
+	t.Parallel()
+
+	demod := New(WithMatchedPreamble())
+
+	if !demod.MatchedPreamble() {
+		t.Error("WithMatchedPreamble option did not enable the toggle")
+	}
+}
+
+func TestWithMatchedPreambleRatioApplies(t *testing.T) {
+	t.Parallel()
+
+	demod := New(WithMatchedPreambleRatio(7))
+
+	if got := demod.MatchedPreambleRatio(); got != 7 {
+		t.Errorf("ratio after WithMatchedPreambleRatio(7) = %d, want 7", got)
+	}
+}
+
+func TestWithMatchedPreambleRatioClampsBelowMinimum(t *testing.T) {
+	t.Parallel()
+
+	demod := New(WithMatchedPreambleRatio(0))
+
+	if got := demod.MatchedPreambleRatio(); got != MinMatchedPreambleRatio {
+		t.Errorf("ratio after WithMatchedPreambleRatio(0) = %d, want clamp to %d",
+			got, MinMatchedPreambleRatio)
+	}
+}
+
 func TestSetErrorCorrectionRoundTrip(t *testing.T) {
 	t.Parallel()
 

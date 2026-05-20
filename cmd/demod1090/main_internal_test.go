@@ -198,6 +198,60 @@ func TestBuildDemodOptionsSkipsRatioWhenZero(t *testing.T) {
 	}
 }
 
+func TestParseConfigMatchedPreambleParses(t *testing.T) {
+	t.Parallel()
+
+	var stderr bytes.Buffer
+
+	cfg, err := parseConfig([]string{"-matched-preamble", "-matched-preamble-ratio", "3"}, &stderr)
+	if err != nil {
+		t.Fatalf("parseConfig: %v", err)
+	}
+
+	if !cfg.matchedPreamble {
+		t.Error("matchedPreamble = false, want true")
+	}
+
+	if cfg.matchedPreambleRatio != 3 {
+		t.Errorf("matchedPreambleRatio = %d, want 3", cfg.matchedPreambleRatio)
+	}
+}
+
+func TestRunRejectsNegativeMatchedPreambleRatio(t *testing.T) {
+	t.Parallel()
+
+	var stdout, stderr bytes.Buffer
+
+	rc := run([]string{"-matched-preamble-ratio", "-1"}, &stdout, &stderr)
+	if rc != 2 {
+		t.Errorf("run rc = %d, want 2 (usage error)", rc)
+	}
+
+	if !strings.Contains(stderr.String(), "matched-preamble-ratio") {
+		t.Errorf("stderr = %q, want diagnostic mentioning matched-preamble-ratio", stderr.String())
+	}
+}
+
+func TestBuildDemodOptionsAppendsMatchedRatioWhenSet(t *testing.T) {
+	t.Parallel()
+
+	cfg := config{
+		sampleRateHz:         2_400_000,
+		matchedPreamble:      true,
+		matchedPreambleRatio: 4,
+	}
+
+	dem := demod.New(buildDemodOptions(cfg)...)
+
+	if !dem.MatchedPreamble() {
+		t.Error("MatchedPreamble = false after buildDemodOptions with matchedPreamble=true")
+	}
+
+	if got := dem.MatchedPreambleRatio(); got != 4 {
+		t.Errorf("MatchedPreambleRatio = %d, want 4", got)
+	}
+}
+
 func TestParseConfigOverrides(t *testing.T) {
 	t.Parallel()
 
