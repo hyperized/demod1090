@@ -284,3 +284,44 @@ func FrameBytesFromDF(df uint8) int {
 
 	return ShortFrameBytes
 }
+
+// validModeSDFMask is the 32-bit set of DF codes the Mode S spec
+// (RTCA DO-181E / Annex 10 Vol IV) assigns to a real downlink
+// message family. Bit n is set when DF code n is defined:
+//
+//	0       short air-air surveillance (ACAS)
+//	4       altitude reply
+//	5       identity reply
+//	11      all-call reply
+//	16      long air-air surveillance (ACAS)
+//	17      ADS-B extended squitter
+//	18      TIS-B / ADS-R extended squitter (non-transponder)
+//	19      military extended squitter
+//	20      Comm-B altitude reply
+//	21      Comm-B identity reply
+//	22      military use
+//	24..31  Comm-D ELM (the top bit of the DF nibble is the only
+//	        significant bit; codes 25..31 alias DF 24)
+//
+// All other codes (1, 2, 3, 6, 7, 8, 9, 10, 12, 13, 14, 15, 23) are
+// reserved or unassigned — real transponders do not emit them, so a
+// candidate whose first-byte DF probe falls in this set is noise.
+//
+//nolint:mnd // bit positions are the documentation.
+const validModeSDFMask uint32 = 0xFF7F0831
+
+// IsValidModeSDF reports whether df identifies a Downlink Format
+// the Mode S spec assigns to a real message. The matched-filter
+// scanner emits ~10× more candidates than CRC-clean frames; most
+// of the rejects are noise whose first-byte DF lands in a reserved
+// code. Callers that decode the DF probe ahead of the full frame
+// (the phase decoder in tryDecodeFrame, primarily) can short-
+// circuit on a false return without computing the remaining bits
+// or the CRC residual — saving substantial work on the hot path.
+//
+// Pre-condition: df < 32 (the 5-bit Downlink Format field cannot
+// exceed that). ExtractDF guarantees this; do not call with a raw
+// byte.
+func IsValidModeSDF(df uint8) bool {
+	return validModeSDFMask&(uint32(1)<<df) != 0
+}

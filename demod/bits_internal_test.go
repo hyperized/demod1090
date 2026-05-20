@@ -208,6 +208,50 @@ func TestFrameBytesFromDFShortVsLong(t *testing.T) {
 	}
 }
 
+// TestIsValidModeSDFSpecAssigned pins the spec-assigned DF set so
+// phase-decode bail-out never starts dropping real downlink formats
+// silently. Update this table only when adding genuine spec-defined
+// codes (military or new ICAO assignments); never to "fix" a test
+// for an experiment that started rejecting valid frames.
+func TestIsValidModeSDFSpecAssigned(t *testing.T) {
+	t.Parallel()
+
+	const commDELMAlias = "Comm-D ELM (DF 24 alias)"
+
+	validDFs := map[uint8]string{
+		0:  "short air-air surveillance (ACAS)",
+		4:  "altitude reply",
+		5:  "identity reply",
+		11: "all-call reply",
+		16: "long air-air surveillance (ACAS)",
+		17: "ADS-B extended squitter",
+		18: "TIS-B / ADS-R extended squitter",
+		19: "military extended squitter",
+		20: "Comm-B altitude reply",
+		21: "Comm-B identity reply",
+		22: "military use",
+		24: "Comm-D ELM (base code)",
+		25: commDELMAlias,
+		26: commDELMAlias,
+		27: commDELMAlias,
+		28: commDELMAlias,
+		29: commDELMAlias,
+		30: commDELMAlias,
+		31: commDELMAlias,
+	}
+
+	const dfFieldCodes = 32 // 5-bit DF field
+
+	for df := range uint8(dfFieldCodes) {
+		got := IsValidModeSDF(df)
+
+		_, want := validDFs[df]
+		if got != want {
+			t.Errorf("IsValidModeSDF(%d) = %v, want %v (%s)", df, got, want, validDFs[df])
+		}
+	}
+}
+
 // FuzzDecodeBitsPhase pushes arbitrary magnitude buffers, sample
 // offsets, bit counts, and sub-sample phase shifts through the
 // PPM decoder. The invariants checked: no panic, no out-of-bounds

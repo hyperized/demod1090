@@ -442,6 +442,20 @@ func (d *Demodulator) tryDecodeFrame(mag []uint16, preambleOffset int, chunkStar
 		decodeBitsPhaseInto(dfProbe[:], mag, dataStart, BitsPerByte, phaseSubTicks)
 
 		format := ExtractDF(dfProbe[0])
+
+		// Bail early on Mode S Downlink Format codes the spec
+		// leaves reserved (1, 2, 3, 6, 7, 8, 9, 10, 12, 13, 14,
+		// 15, 23). Real transponders cannot emit these; a probe
+		// landing here is noise. Skipping the remaining bit decode
+		// + CRC24 + correction round is a sizable wall-time win —
+		// the phase decoder is ~66 % of Pi CPU on the matched-
+		// filter pipeline per the May 2026 pprof, and ~40 % of
+		// noise candidates' first-byte probes fall in this set
+		// (13 of 32 codes).
+		if !IsValidModeSDF(format) {
+			continue
+		}
+
 		frameBytes := FrameBytesFromDF(format)
 		frameBits := frameBytes * BitsPerByte
 
