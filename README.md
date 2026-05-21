@@ -102,9 +102,7 @@ Flags:
 - `--matched-preamble` (default off — magnitude-domain matched-filter detector with a 3-of-4 per-pulse-pair structural veto. Recovers more weak preambles than `--permissive-preamble`; pair with `--error-correction`. Overrides `--permissive-preamble` when both are set.)
 - `--matched-preamble-ratio N` (default `0` = library default 2; override the matched-filter per-sample-average pulse:gap ratio. Drop to `1` for the most aggressive recall — beats readsb on aircraft count on every capture we've tested, at higher decode cost.)
 - `--phase-decode-workers N` (default `0` = `runtime.NumCPU()`). In `--beast` / `--decode` / `--replay-iq` streaming modes this is the number of goroutines the **tile pipeline** uses to scan and phase-decode concurrent IQ tiles. In `--tui` mode it's the number of goroutines `Demodulator.Process` fans out across when a chunk has ≥ 64 candidates (the within-chunk phase decoder, used because TUI doesn't run the tile pipeline). Pass `1` to disable both forms of multi-threading. Drop below `NumCPU()` to reserve cores for other workloads on the same host.
-- `--tui` (default off — open a live in-app TUI with per-DF counters, single-bit-correction yield, preamble→frame ratio, scrolling recent-frames stream, and live keybind toggles for detector / correction modes and (on real SDRs) manual gain, one-shot LNA auto-tune, and 3D LNA × Mix × VGA sweep. Mutually exclusive with `--beast`, `--beast-listen`, `--decode`, `--capture-iq`.)
-
-  ![demod1090 --tui mid-sweep, showing DF distribution histogram, scrolling recent-frames stream, and the 3D gain-sweep footer](tui.png)
+- `--tui` (default off — open a live in-app TUI; see "TUI mode" below. Mutually exclusive with `--beast`, `--beast-listen`, `--decode`, `--capture-iq`.)
 - `--auto-sweep` (default off — daemon-mode preflight: walk the 3D LNA × Mix × VGA gain grid scoring each cell by DF 17 / DF 18-valid frames/sec, apply the winning cell, then drop into the normal emit loop. ~96 s startup cost. Backed by the public `github.com/hyperized/demod1090/sweep` package so other ADSB consumers can reuse the algorithm. Mutually exclusive with `--auto-gain` and `--replay-iq`.)
 - `--probe-stats` (default off — open the device, sample averaged signal stats over ~500 ms, print to stderr, and exit. No streaming — quick way to characterise the RF chain at a given gain config.)
 - `--capture-iq <path>` (default unset — also write raw IQ to disk while streaming)
@@ -122,6 +120,31 @@ Gain flags resolve in this order:
 3. `--vga-gain` (raw step 0..15) **or** `--vga-gain-db` (centi-dB target, e.g. `1600` for +16.00 dB). VGA's scale is documented (3.5 dB/step, range -12.0 dB to +40.5 dB per R860 datasheet table 6-3); pick whichever flag matches your mental model. `--vga-gain` wins if both are set.
 
 `-1` (the `sdr.GainAGC` sentinel) hands a stage back to the chip's AGC. AGC is the default for all three stages, but on every chain we've measured `--auto-gain` outperforms it by 4–53×; consider AGC the "library compatibility" default and `--auto-gain` the "I just want frames" default.
+
+## TUI mode
+
+`--tui` opens an in-process terminal UI for interactive detector tuning, error-correction A/B-testing, gain stepping, and live 3D gain sweeps. Useful for bringing up a new RF chain, diagnosing a yield drop after the antenna moved, comparing two detector configurations against the same incoming stream, or eyeballing a `--auto-sweep` run before deciding what to bake into a daemon-mode startup.
+
+![demod1090 --tui mid-sweep, showing the DF distribution histogram, scrolling recent-frames stream, and the 3D gain-sweep footer](tui.png)
+
+The header summarises recent state: frames decoded, preamble candidates, detector yield (frames / preambles), single-bit-corrected count, sample rate, current per-stage gain, bias-tee state, and the auto-tune / sweep status when one is in flight. The left column is a per-DF histogram — see at a glance which traffic mix the chain is admitting. The right column scrolls the recent-frames stream with timestamps, DF labels, signal magnitudes, and the raw hex. The footer carries the active mode's progress and key reminders.
+
+Keybinds (toggles work on both replay and live SDR; gain and walker keys are live-SDR only):
+
+| Key | Action |
+|---|---|
+| `p` | toggle permissive preamble detector |
+| `e` | toggle single-bit error correction |
+| `r` | reset counters (suppressed while a walker is running) |
+| `l` / `L` | LNA gain step up / down |
+| `m` / `M` | Mixer gain step up / down |
+| `v` / `V` | VGA gain step up / down |
+| `b` | toggle bias-tee |
+| `a` | one-shot LNA auto-tune; second press cancels |
+| `s` | 3D LNA × Mix × VGA sweep; second press cancels |
+| `q` / `Ctrl-C` / `Esc` | quit |
+
+Both walkers (`a` and `s`) optimise **decoded DF 17 / DF 18-valid frames per second** — a directly-meaningful metric rather than a sat-based proxy. The TUI owns stdout for its render loop, so it's mutually exclusive with `--beast`, `--beast-listen`, `--decode`, and `--capture-iq`.
 
 ## Example setups
 
