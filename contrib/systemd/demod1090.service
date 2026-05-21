@@ -32,6 +32,14 @@ Documentation=https://github.com/hyperized/demod1090
 After=network-online.target
 Wants=network-online.target
 
+# Bound restart-loops: if the unit fails 5 times within a minute (e.g.
+# the USB device is unplugged), give up rather than thrashing.
+# systemctl reset-failed clears the counter when the device returns.
+# Note: these belong under [Unit], not [Service] — systemd warns
+# about the latter on load.
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
 [Service]
 Type=simple
 User=ubuntu
@@ -65,12 +73,6 @@ StandardError=journal
 
 Restart=on-failure
 RestartSec=2s
-
-# Bound restart-loops: if the unit fails 5 times within a minute (e.g.
-# the USB device is unplugged), give up rather than thrashing.
-# systemctl reset-failed clears the counter when the device returns.
-StartLimitIntervalSec=60s
-StartLimitBurst=5
 
 # Hardening — kept modest because demod1090 needs raw USB access via
 # /dev/bus/usb/* and a TCP listen socket. Anything stricter
