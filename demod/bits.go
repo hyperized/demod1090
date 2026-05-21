@@ -239,27 +239,122 @@ func sampleInFirstHalf(sampleIdx, midpointTicks int) bool {
 	return sampleIdx*sampleTickStep <= midpointTicks
 }
 
+// bitMaxIdx is the largest bit index the production decoder is
+// ever asked for: BitsLongFrame = 112. Anchors the precomputed
+// half-partition table at init time so out-of-range bitIdx panics
+// at table access rather than producing a silently-wrong decode.
+const bitMaxIdx = BitsLongFrame
+
+// bitMaxSamplesPerHalf bounds the fixed-size index arrays inside
+// bitHalfPartition. At 2.4 MS/s a bit spans at most 3 samples
+// (12 ticks ÷ 5 ticks/sample = 2.4); the half-midpoint partition
+// can drop all 3 into one half (e.g. bit 0 at phase 0 has samples
+// at ticks 0, 5, 10 with midpoint 6 — first half holds samples 0
+// and 1). Three is a safe upper bound across the [phaseFloor,
+// phaseFloor+subSampleAlignmentCount) phase range; init() panics
+// if a future phase widening violates the bound.
+const bitMaxSamplesPerHalf = 3
+
+// bitHalfPartition is the precomputed split of one bit-window's
+// magnitude samples into first-half / second-half index lists.
+// One entry covers a unique (bitIdx, phaseStep) tuple; the entire
+// table lives at package scope and is rebuilt only at init().
+//
+// The decoder's inner loop replaces the previous per-call
+// arithmetic (~4 integer divisions in bitSampleSpan + one
+// sampleInFirstHalf branch per sample) with two short array
+// walks — typically 1-2 indices per half, all derived from a
+// single 16-byte cache-line load.
+//
+// Indices are sample positions relative to the decoder's offset
+// argument, i.e. mag[offset + first[i]] reads sample first[i]'s
+// magnitude. int16 is wide enough for the worst case (long-frame
+// bit 111 lands around sample 270) and keeps the table in L1.
+type bitHalfPartition struct {
+	first   [bitMaxSamplesPerHalf]int16
+	firstN  uint8
+	second  [bitMaxSamplesPerHalf]int16
+	secondN uint8
+}
+
+// bitHalfPartitionTable resolves (bitIdx, phaseStep) to the
+// pre-split sample-index lists the decoder reads.
+//
+// Pre-init the dimensions explicitly so the table sits in the
+// .rodata segment as a constant-shape array — a separate init()
+// fills the entries with the values bitSampleSpan and
+// sampleInFirstHalf would have computed at runtime. The two
+// helpers stay live; tests, synth fixtures and any future caller
+// outside the hot path keep using them.
+//
+//nolint:gochecknoglobals // immutable lookup table built once at init.
+var bitHalfPartitionTable [bitMaxIdx][subSampleAlignmentCount]bitHalfPartition
+
+//nolint:gochecknoinits // populate the lookup table once at package init.
+func init() {
+	for bitIdx := range bitMaxIdx {
+		for step := range subSampleAlignmentCount {
+			phaseSubTicks := phaseFloor + step
+
+			firstSampleIdx, lastSampleIdx, midpointTicks := bitSampleSpan(bitIdx, phaseSubTicks)
+
+			var entry bitHalfPartition
+
+			for sampleIdx := firstSampleIdx; sampleIdx <= lastSampleIdx; sampleIdx++ {
+				if sampleInFirstHalf(sampleIdx, midpointTicks) {
+					if int(entry.firstN) >= bitMaxSamplesPerHalf {
+						panic("demod: bitMaxSamplesPerHalf overflow in first half")
+					}
+
+					//nolint:gosec // sampleIdx fits int16 across all (bitIdx, phase) combinations.
+					entry.first[entry.firstN] = int16(sampleIdx)
+					entry.firstN++
+				} else {
+					if int(entry.secondN) >= bitMaxSamplesPerHalf {
+						panic("demod: bitMaxSamplesPerHalf overflow in second half")
+					}
+
+					//nolint:gosec // sampleIdx fits int16 across all (bitIdx, phase) combinations.
+					entry.second[entry.secondN] = int16(sampleIdx)
+					entry.secondN++
+				}
+			}
+
+			bitHalfPartitionTable[bitIdx][step] = entry
+		}
+	}
+}
+
 // bitHalfMaxima returns the strongest magnitude in bit `bitIdx`'s
 // first half and second half, using `phaseSubTicks` to shift the
 // bit-start anchor by a fractional sub-sample amount (in 1/12-µs
-// ticks). At 2.4 MS/s a bit spans 2 or 3 samples; the partition is
-// decided by sampleInFirstHalf against the shifted bit midpoint.
+// ticks). At 2.4 MS/s a bit spans 2 or 3 samples; the partition
+// of those samples between halves is precomputed in
+// bitHalfPartitionTable so the inner loop is two short array
+// walks — no integer division, no per-sample classification
+// branch.
+//
+// Precondition: bitIdx < BitsLongFrame and phaseSubTicks ∈
+// [phaseFloor, phaseFloor + subSampleAlignmentCount). The
+// production callers (tryDecodeFrameWith via decodeBitsPhaseInto)
+// already enforce both. Out-of-range inputs panic on the table
+// access — preferred over a silent miscalculation.
 func bitHalfMaxima(mag []uint16, offset, bitIdx, phaseSubTicks int) (uint16, uint16) {
-	firstSampleIdx, lastSampleIdx, midpointTicks := bitSampleSpan(bitIdx, phaseSubTicks)
+	partition := &bitHalfPartitionTable[bitIdx][phaseSubTicks-phaseFloor]
 
 	var firstMax, secondMax uint16
 
-	for sampleIdx := firstSampleIdx; sampleIdx <= lastSampleIdx; sampleIdx++ {
-		mval := mag[offset+sampleIdx]
+	for i := range partition.firstN {
+		mval := mag[offset+int(partition.first[i])]
+		if mval > firstMax {
+			firstMax = mval
+		}
+	}
 
-		if sampleInFirstHalf(sampleIdx, midpointTicks) {
-			if mval > firstMax {
-				firstMax = mval
-			}
-		} else {
-			if mval > secondMax {
-				secondMax = mval
-			}
+	for i := range partition.secondN {
+		mval := mag[offset+int(partition.second[i])]
+		if mval > secondMax {
+			secondMax = mval
 		}
 	}
 

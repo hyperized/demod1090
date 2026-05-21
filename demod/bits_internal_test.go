@@ -252,6 +252,73 @@ func TestIsValidModeSDFSpecAssigned(t *testing.T) {
 	}
 }
 
+// TestBitHalfPartitionTableMatchesLiveMath pins the precomputed
+// half-partition lookup against the bitSampleSpan +
+// sampleInFirstHalf path it replaces. Any future change that
+// edits one branch and forgets the other lights up here instead
+// of silently corrupting decoded bits.
+//
+// Iterates every (bitIdx, phaseStep) the production decoder is
+// allowed to feed into the table — the full long-frame width
+// (BitsLongFrame) across the documented phase window
+// [phaseFloor, phaseFloor + subSampleAlignmentCount). Compares
+// the recorded first/second index lists element-by-element.
+func TestBitHalfPartitionTableMatchesLiveMath(t *testing.T) {
+	t.Parallel()
+
+	for bitIdx := range bitMaxIdx {
+		for step := range subSampleAlignmentCount {
+			verifyBitHalfPartitionEntry(t, bitIdx, step)
+		}
+	}
+}
+
+// verifyBitHalfPartitionEntry compares one precomputed table cell
+// against what bitSampleSpan + sampleInFirstHalf would have
+// produced inline. Split out of the test loop so the outer pair-
+// iteration doesn't exceed the cognitive-complexity budget.
+func verifyBitHalfPartitionEntry(t *testing.T, bitIdx, step int) {
+	t.Helper()
+
+	phaseSubTicks := phaseFloor + step
+
+	firstSampleIdx, lastSampleIdx, midpointTicks := bitSampleSpan(bitIdx, phaseSubTicks)
+
+	var wantFirst, wantSecond []int
+
+	for sampleIdx := firstSampleIdx; sampleIdx <= lastSampleIdx; sampleIdx++ {
+		if sampleInFirstHalf(sampleIdx, midpointTicks) {
+			wantFirst = append(wantFirst, sampleIdx)
+		} else {
+			wantSecond = append(wantSecond, sampleIdx)
+		}
+	}
+
+	got := &bitHalfPartitionTable[bitIdx][step]
+
+	if int(got.firstN) != len(wantFirst) {
+		t.Fatalf("bit %d step %d: firstN = %d, want %d", bitIdx, step, got.firstN, len(wantFirst))
+	}
+
+	if int(got.secondN) != len(wantSecond) {
+		t.Fatalf("bit %d step %d: secondN = %d, want %d", bitIdx, step, got.secondN, len(wantSecond))
+	}
+
+	for i, sampleIdx := range wantFirst {
+		if int(got.first[i]) != sampleIdx {
+			t.Errorf("bit %d step %d first[%d] = %d, want %d",
+				bitIdx, step, i, got.first[i], sampleIdx)
+		}
+	}
+
+	for i, sampleIdx := range wantSecond {
+		if int(got.second[i]) != sampleIdx {
+			t.Errorf("bit %d step %d second[%d] = %d, want %d",
+				bitIdx, step, i, got.second[i], sampleIdx)
+		}
+	}
+}
+
 // FuzzDecodeBitsPhase pushes arbitrary magnitude buffers, sample
 // offsets, bit counts, and sub-sample phase shifts through the
 // PPM decoder. The invariants checked: no panic, no out-of-bounds

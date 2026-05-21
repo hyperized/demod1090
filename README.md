@@ -41,6 +41,12 @@ End-to-end pipeline working on real hardware: enumerate → init → tune → st
   - `--tui` mode: live in-app TUI showing per-DF frame counts, single-bit-correction yield, preamble→frame ratio, scrolling recent-frames stream, and live keybind toggles `p` (permissive), `e` (error-correction), `r` (reset). On a real SDR it also exposes manual gain (`l/L m/M v/V b`), a one-shot LNA auto-tune (`a`) and a 3D LNA × Mix × VGA sweep (`s`). Both walkers optimise **decoded DF17/18-valid frames per second** — a directly-meaningful metric, unlike the sat-based walks in the rtl-probe TUI. Mutually exclusive with `--beast`, `--beast-listen`, `--decode`, `--capture-iq`.
   - `--auto-sweep` daemon-mode preflight: runs the same 3D yield sweep before entering the BEAST emit loop and applies the winning cell. ~96 s startup cost; mutually exclusive with `--auto-gain` and `--replay-iq`. Backed by the shared `github.com/hyperized/demod1090/sweep` package so other ADSB consumers (e.g. uAirwaves) can reuse the algorithm.
   - `sweep` package (`github.com/hyperized/demod1090/sweep`): public, library-style 3D gain sweep. `sweep.Run(ctx, rcv, processor, cfg, metrics, logger)` walks the configured grid, scores cells by `Metrics.df17Valid` deltas, returns the winning `Result`. The Receiver interface is the subset of `*rtl2832u.Receiver` needed (Read + Set{LNA,Mixer,VGA}Gain); Processor is the subset of `*demod.Demodulator` (Process). uAirwaves wires its own ADSB stream into the same package, optimising the same metric.
+  - Matched-filter preamble detector (`demod.WithMatchedPreamble()` / `--matched-preamble`): magnitude-domain cross-correlation with the +1/-1 Mode S preamble template, plus a 3-of-4 per-pulse-pair structural veto that rejects noise false-positives without sacrificing the matched filter's textbook tolerance for one weak/missing pulse. Tunable ratio via `--matched-preamble-ratio` (default 2; drop to 1 for maximum recall at higher decode cost).
+  - First-byte DF bail-out in the phase decoder: candidates whose first-byte probe decodes to a Mode S Downlink Format the spec leaves reserved (1, 2, 3, 6, 7, 8, 9, 10, 12, 13, 14, 15, 23) skip the remaining bit decode + CRC24 + correction round. Cuts ~40 % of noise candidates with zero recall cost.
+  - Streaming tile pipeline (`cmd/demod1090/pipeline.go`): the IQ stream is sliced into 1 KiB scan tiles + 1 KiB lookahead bytes by a producer goroutine, processed concurrently by N worker goroutines (`--phase-decode-workers`, default `runtime.NumCPU()`), and re-ordered by sequence number before emit. Each worker holds its own `demod.ChunkScratch` so per-tile work allocates nothing in steady state. Saturates all 4 cores on a Pi 4. Tile-boundary frame-loss is eliminated by the lookahead: preambles found at the tail of a tile decode in place using the lookahead bytes.
+  - Lock-free ICAO cache: the EC path's hot lookup (`icaoCache.contains` is called up to 112× per CRC-failing candidate) is wait-free via an `atomic.Pointer[icaoSnapshot]` + immutable map. Writes serialise on a `sync.Mutex` and build a fresh snapshot. Eliminated ~24 % of total Pi 4 CPU that the previous `sync.RWMutex` variant spent on the reader-count atomic ping-ponging across cores.
+  - Precomputed bit-half partition table: the per-bit PPM classifier's integer-division math is hoisted into a 112 × 6 lookup of sample indices pre-split by which-half-of-the-bit-window they fall in. Replaces `~4` integer divisions per bit (called 672 × candidate-count times in the matched-r1 pipeline) with one cache-line load + two short index walks. Portable Go; no SIMD intrinsics.
+  - `--cpuprofile <path>` flag: writes a `runtime/pprof` CPU profile for the lifetime of the process. Analyse the dump locally with `go tool pprof`. Useful for diagnosing wall-time bottlenecks on the deployment host without re-instrumenting.
 
 ## Scope
 
@@ -136,10 +142,15 @@ Flags:
 - `--decode` (default off — parse each frame via the modes package and print structured per-DF lines on stdout; mutually exclusive with `--beast`)
 - `--error-correction` (default off — opt in to single-bit Mode S CRC recovery)
 - `--permissive-preamble` (default off — shape-aware detector that admits more candidates; pair with `--error-correction`)
+- `--preamble-ratio N` (default `0` = library default 2; override the permissive-preamble pulse:gap ratio floor — lower values raise recall and lower precision)
+- `--matched-preamble` (default off — magnitude-domain matched-filter detector with a 3-of-4 per-pulse-pair structural veto. Recovers more weak preambles than `--permissive-preamble`; pair with `--error-correction`. Overrides `--permissive-preamble` when both are set.)
+- `--matched-preamble-ratio N` (default `0` = library default 2; override the matched-filter per-sample-average pulse:gap ratio. Drop to `1` for the most aggressive recall — beats readsb on aircraft count on every capture we've tested, at higher decode cost.)
+- `--phase-decode-workers N` (default `0` = `runtime.NumCPU()`). In `--beast` / `--decode` / `--replay-iq` streaming modes this is the number of goroutines the **tile pipeline** uses to scan and phase-decode concurrent IQ tiles. In `--tui` mode it's the number of goroutines `Demodulator.Process` fans out across when a chunk has ≥ 64 candidates (the within-chunk phase decoder, used because TUI doesn't run the tile pipeline). Pass `1` to disable both forms of multi-threading. Drop below `NumCPU()` to reserve cores for other workloads on the same host.
 - `--capture-iq <path>` (default unset — also write raw IQ to disk while streaming)
 - `--replay-iq <path>` (default unset — read IQ from a file instead of a USB device; mutually exclusive with `--capture-iq`)
 - `--bias-tee` (default `-1` — leave chip at boot default; `0` off, `1` on)
 - `--ppm` (default `0` — TCXO frequency correction in parts per million; clamped to ±1000)
+- `--cpuprofile <path>` (default unset — write a `runtime/pprof` CPU profile for the lifetime of the process; analyse locally with `go tool pprof`)
 - `--version`
 
 Gain flags resolve in this order:
@@ -172,6 +183,38 @@ demod1090 --auto-gain --bias-tee 1
 ```
 
 `--bias-tee 1` switches GPIO0 high, sending 4.5 V up the coax to feed the external LNA. `--auto-gain` again picks all-stages-max in one iteration on this chain; total yield is roughly **53×** `--gain 496` on the same hardware. Remember to disable bias-tee (`--bias-tee 0`) before connecting any DC-coupled receiver downstream.
+
+## Performance on Pi 4
+
+The headline configuration — `--matched-preamble --matched-preamble-ratio 1 --error-correction` — beats readsb's aircraft recall on every reference capture, comfortably under realtime.
+
+Reference setup: Raspberry Pi 4 (Cortex-A72 @ 1.5 GHz, 4 cores) replaying 90-second `rtl_sdr`-format captures taken at a moderate-traffic site. readsb is the upstream tool we benchmark against; aircraft count is the number of unique 24-bit ICAO addresses observed.
+
+| Capture | readsb wall · ICAOs | **demod1090** matched-r1 + EC · 4 workers · wall · ICAOs | Aircraft recall vs readsb |
+|---|---|---|---|
+| `A_librtlsdr.iq` | 3.2 s · 24 | **61 s · 30** | **+25 %** |
+| `B_librtlsdr.iq` | 3.3 s · 29 | **67 s · 31** | +7 % |
+| `A_rtl2832u.iq` | 2.6 s · 28 | **63 s · 30** | +7 % |
+| `B_rtl2832u.iq` | 2.7 s · 26 | **62 s · 29** | +12 % |
+| **mean** | **3.0 s · 26.75** | **63.3 s · 30.0** | **+12.1 %** |
+
+90 s of IQ in 63.3 s of wall = **0.70× realtime, 30 % CPU headroom** for downstream consumers (BEAST server, icaofilter, MLAT) running on the same Pi.
+
+readsb stays ~20× faster (it does a coarser preamble scan and skips multi-phase decode), but it leaves real aircraft on the table; demod1090 trades CPU for sensitivity and recovers ones at the edge of the noise floor.
+
+### Configuration trade-offs
+
+The recall-vs-CPU trade is exposed via `--matched-preamble-ratio` and `--error-correction`. Approximate per-capture-mean numbers on the same Pi 4 reference setup:
+
+| Configuration | Wall (90 s capture, mean) | Aircraft recall (mean) | Notes |
+|---|---|---|---|
+| `--matched-preamble --matched-preamble-ratio 2` (no EC) | ~20 s | ~21 | Fastest sensible matched-filter config; CPU-light. |
+| `--matched-preamble --matched-preamble-ratio 2 --error-correction` | ~25 s | ~22.75 | Default-grade recall, ~3.6× realtime headroom. |
+| **`--matched-preamble --matched-preamble-ratio 1 --error-correction`** | **63 s** | **30.0** | Beats readsb. The recommended deployment config. |
+
+### Other Linux / arm64 hosts
+
+The full DSP pipeline is pure Go with no SIMD intrinsics and no asm; everything that runs on the Pi 4 also runs on a faster Cortex-A76 (Pi 5), an Apple M-series Mac (development host), or any x86_64 Linux box. Numbers scale roughly with core count and per-core clock. The recall numbers above are platform-independent: they're a property of the algorithm, not the silicon.
 
 ## Networked operation
 

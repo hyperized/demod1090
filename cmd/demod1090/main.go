@@ -327,11 +327,14 @@ func registerPreambleFlags(flagSet *flag.FlagSet, cfg *config) {
 		"override the matched-filter per-sample-average pulse:gap ratio. 0 = use the "+
 			"library default (currently 2). Has no effect without --matched-preamble.")
 	flagSet.IntVar(&cfg.phaseDecodeWorkers, "phase-decode-workers", 0,
-		"number of goroutines that share the per-chunk phase-decode workload. 0 = "+
-			"library default (= runtime.NumCPU() at startup). 1 keeps the historical "+
-			"single-threaded path (no goroutine overhead). On a Pi 4 (4 cores) leave "+
-			"at the default for the matched-filter pipeline, drop to 3 when one core "+
-			"is reserved for a downstream BEAST server.")
+		"number of phase-decode goroutines. In --beast / --decode / --replay-iq streaming "+
+			"modes this drives the tile-pipeline worker count (one goroutine per concurrent "+
+			"IQ tile). In --tui mode this drives the within-chunk fan-out inside "+
+			"Demodulator.Process (used because TUI does not run the tile pipeline). "+
+			"0 = library default (= runtime.NumCPU() at startup); 1 disables both forms of "+
+			"multi-threading (the historical single-thread streamFrames path). On a Pi 4 "+
+			"leave at the default; drop to 3 when one core is reserved for a downstream "+
+			"BEAST server or other workload on the same host.")
 }
 
 // validatePreambleRatios checks the numeric preamble-ratio flags.
