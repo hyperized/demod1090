@@ -68,6 +68,7 @@ type config struct {
 	matchedPreambleRatio    int
 	phaseDecodeWorkers      int
 	tui                     bool
+	cpuProfile              string
 
 	captureIQPath string
 	replayIQPath  string
@@ -173,6 +174,11 @@ func parseConfig(args []string, stderr io.Writer) (config, error) {
 	flagSet.BoolVar(&cfg.probeStats, "probe-stats", false,
 		"open the device, sample the I/Q stream, print host-side magnitude "+
 			"statistics (saturation fraction, RMS, peak, DC) to stderr and exit")
+	flagSet.StringVar(&cfg.cpuProfile, "cpuprofile", "",
+		"write a runtime/pprof CPU profile to this file path for the lifetime "+
+			"of the process. Useful for diagnosing wall-time bottlenecks on the "+
+			"deployment host — analyse the dump locally with `go tool pprof`. "+
+			"Empty (default) disables profiling.")
 	flagSet.BoolVar(&cfg.tui, "tui", false,
 		"open a live demodulator TUI instead of writing frames to stdout. "+
 			"Shows per-DF counters, single-bit-correction yield, preamble→frame "+
@@ -421,6 +427,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	if code := validateConfig(cfg, stderr); code != 0 {
 		return code
+	}
+
+	if cfg.cpuProfile != "" {
+		stop, err := startCPUProfile(cfg.cpuProfile)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "demod1090: cpuprofile: %v\n", err)
+
+			return 1
+		}
+		defer stop()
 	}
 
 	if cfg.probeStats {

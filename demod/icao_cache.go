@@ -1,6 +1,9 @@
 package demod
 
-import "sync"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 // ICAO cache
 // ==========
@@ -13,7 +16,7 @@ import "sync"
 // matches the AA extracted from the frame body, we add that AA
 // (= ICAO) to a bounded cache.
 //
-// The cache is intentionally simple for v1:
+// The cache is intentionally simple:
 //
 //   - fixed capacity (icaoCacheCapacity)
 //   - FIFO eviction (oldest insertion drops first)
@@ -23,14 +26,22 @@ import "sync"
 //   - dedup on add (re-adding an existing entry is a no-op; we do
 //     not promote it to MRU, so the cache is approximate-LRU)
 //
-// Membership is checked O(1) via a uint32-keyed map; the entries
-// slice keeps insertion order for eviction. Both structures are
-// kept in sync inside the methods. The cache is safe for
-// concurrent access (sync.RWMutex): the multi-threaded phase
-// decoder has N workers learning + looking up ICAOs in parallel.
-// Contention is low because writes happen only on clean DF 17/18
-// frames (rare among candidates); reads dominate but use RLock so
-// they don't serialise.
+// Concurrency: the cache uses a lock-free copy-on-write snapshot
+// for reads. contains() loads an *icaoSnapshot via atomic.Pointer
+// (single load, no CAS, no mutex), then does a wait-free map
+// lookup. Writes (add()) take a mutex, build a fresh snapshot
+// (copying entries + rebuilding the set map), and atomically
+// replace the pointer.
+//
+// This matters because EC's per-frame cache walk hits contains()
+// up to 112 times (one per bit position in a long frame); on a
+// matched-r1 + EC pipeline at full traffic that's ~170M lookups
+// in 90s of IQ across 4 workers. The previous sync.RWMutex
+// version showed ~24 % of total Pi CPU spent in the read-lock
+// atomic counter + cache-line bouncing across cores. The snapshot
+// pattern eliminates the read-side atomic almost entirely (one
+// pointer load per call), trading a copy-on-write per add() that
+// runs at most once per unique aircraft seen.
 
 // icaoCacheCapacity caps the cache size. 1024 ICAOs is enough to
 // hold every aircraft within line-of-sight at a busy site (large
@@ -39,62 +50,91 @@ import "sync"
 // capacity, so we don't want this much larger than necessary.
 const icaoCacheCapacity = 1024
 
+// icaoSnapshot is the immutable read-side view of the cache. New
+// snapshots are built on every add(); contains() reads through the
+// atomic pointer with no synchronisation.
+type icaoSnapshot struct {
+	entries []uint32            // FIFO order, kept for the eviction policy
+	set     map[uint32]struct{} // wait-free membership lookup
+}
+
 // icaoCache is a bounded, thread-safe set of recently-seen ICAO
-// addresses. Use newICAOCache to construct one with the default
-// capacity.
+// addresses. Reads are lock-free (atomic snapshot load). Writes
+// serialise on a sync.Mutex and build a fresh snapshot.
+//
+// Use newICAOCache to construct one with the default capacity.
 type icaoCache struct {
-	mu       sync.RWMutex
+	current  atomic.Pointer[icaoSnapshot]
+	writeMu  sync.Mutex
 	capacity int
-	entries  []uint32
-	set      map[uint32]struct{}
 }
 
 func newICAOCache(capacity int) *icaoCache {
-	return &icaoCache{
-		capacity: capacity,
-		entries:  make([]uint32, 0, capacity),
-		set:      make(map[uint32]struct{}, capacity),
-	}
+	cache := &icaoCache{capacity: capacity}
+	cache.current.Store(&icaoSnapshot{
+		entries: make([]uint32, 0, capacity),
+		set:     make(map[uint32]struct{}, capacity),
+	})
+
+	return cache
 }
 
 // add records an ICAO. If the cache is at capacity the oldest
 // entry is evicted; if the ICAO is already present the call is a
 // no-op (we don't promote to MRU — the cache only needs to
 // approximate "recently seen").
+//
+// Always allocates a fresh snapshot on success; the old snapshot
+// is dropped (its readers in flight finish their lookups against
+// it via the pointer they already loaded). This is the price of
+// the wait-free read path.
 func (c *icaoCache) add(icao uint32) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 
-	if _, exists := c.set[icao]; exists {
+	cur := c.current.Load()
+	if _, exists := cur.set[icao]; exists {
 		return
 	}
 
-	if len(c.entries) >= c.capacity {
-		evicted := c.entries[0]
-		c.entries = c.entries[1:]
+	newLen := len(cur.entries)
 
-		delete(c.set, evicted)
+	var newEntries []uint32
+
+	if newLen >= c.capacity {
+		// Evict the oldest entry by copying from index 1 onward.
+		newEntries = make([]uint32, 0, c.capacity)
+		newEntries = append(newEntries, cur.entries[1:]...)
+	} else {
+		newEntries = make([]uint32, 0, c.capacity)
+		newEntries = append(newEntries, cur.entries...)
 	}
 
-	c.entries = append(c.entries, icao)
-	c.set[icao] = struct{}{}
+	newEntries = append(newEntries, icao)
+
+	newSet := make(map[uint32]struct{}, len(newEntries))
+	for _, entry := range newEntries {
+		newSet[entry] = struct{}{}
+	}
+
+	c.current.Store(&icaoSnapshot{
+		entries: newEntries,
+		set:     newSet,
+	})
 }
 
-// contains reports whether icao is in the cache.
+// contains reports whether icao is in the cache. Wait-free: a
+// single atomic pointer load plus a map lookup against the
+// immutable snapshot at that pointer.
 func (c *icaoCache) contains(icao uint32) bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
-	_, ok := c.set[icao]
+	snap := c.current.Load()
+	_, ok := snap.set[icao]
 
 	return ok
 }
 
 // len reports the current entry count. Useful for tests and for
-// future telemetry.
+// future telemetry. Wait-free, same atomic load path as contains.
 func (c *icaoCache) len() int {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
-	return len(c.entries)
+	return len(c.current.Load().entries)
 }
