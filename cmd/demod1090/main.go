@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -463,7 +464,45 @@ func replayStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int
 	}
 	defer shutdown()
 
-	return streamFrames(ctx, reader, dem.Process, cfg, publisherFor(srv), stdout, stderr)
+	return runStreamLoop(ctx, reader, dem, cfg, publisherFor(srv), stdout, stderr)
+}
+
+// runStreamLoop picks the per-cfg variant of the read-demodulate-
+// emit loop. When phaseDecodeWorkers ≥ 2 (default since
+// runtime.NumCPU() on any non-trivial host) the streaming tile
+// pipeline runs the IQ stream through a worker pool with N-way
+// concurrency. Otherwise the historical single-thread
+// streamFrames loop is preserved (used by tests, TUI, and any
+// explicit --phase-decode-workers=1 invocation).
+func runStreamLoop(
+	ctx context.Context,
+	reader sampleReader,
+	dem *demod.Demodulator,
+	cfg config,
+	publisher framePublisher,
+	stdout, stderr io.Writer,
+) int {
+	workers := pipelineWorkerCount(cfg)
+	if workers >= 2 {
+		return streamFramesPipelined(ctx, reader, dem, workers, cfg, publisher, stdout, stderr)
+	}
+
+	return streamFrames(ctx, reader, dem.Process, cfg, publisher, stdout, stderr)
+}
+
+// pipelineWorkerCount derives the tile-pipeline worker count from
+// the CLI config. 0 (the unset sentinel) means "library default";
+// the demod package already resolves that to runtime.NumCPU() at
+// New() time, but the pipeline driver needs the same value to
+// size its worker pool. Read it back from the Demodulator after
+// construction, or re-derive NumCPU here? Simpler to re-derive —
+// keeps the pipeline self-contained.
+func pipelineWorkerCount(cfg config) int {
+	if cfg.phaseDecodeWorkers > 0 {
+		return cfg.phaseDecodeWorkers
+	}
+
+	return runtime.NumCPU()
 }
 
 // buildDemodOptions assembles the demod.Option slice that
@@ -665,7 +704,7 @@ func runStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int {
 	}
 	defer shutdown()
 
-	return streamFrames(ctx, streamReader, dem.Process, cfg, publisherFor(srv), stdout, stderr)
+	return runStreamLoop(ctx, streamReader, dem, cfg, publisherFor(srv), stdout, stderr)
 }
 
 // publisherFor lifts a *beastsrv.Server into the framePublisher

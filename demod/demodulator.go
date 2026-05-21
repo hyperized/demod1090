@@ -378,10 +378,48 @@ const parallelDecodeMinCandidates = 64
 // it. The Frame.Bytes slices are also fresh — safe to keep
 // across subsequent Process calls.
 func (d *Demodulator) Process(samples []byte) []Frame {
-	mag := d.magnitudeChunk(samples)
-
 	chunkStart := d.sampleCounter
-	d.sampleCounter += int64(len(mag))
+	d.sampleCounter += int64(len(samples) / iqBytesPerSample)
+
+	return d.processChunkInto(samples, chunkStart, &d.magBuf, d.frameBuf[:])
+}
+
+// ProcessChunk is the position-explicit variant of Process. The
+// caller passes the sample-counter value the chunk should be
+// stamped with instead of reading and mutating the Demodulator's
+// internal counter; nothing in this call path touches d.magBuf or
+// d.frameBuf, so multiple goroutines may invoke it on the same
+// Demodulator concurrently (subject only to the icaoCache's
+// internal lock, which is RWMutex-protected).
+//
+// Use ProcessChunk to feed the streaming tile pipeline. Use
+// Process for back-compat single-writer paths (TUI, single-thread
+// debug). Per-call scratch is freshly allocated; the hot-path
+// reuse Process gets out of d.magBuf is intentionally absent here
+// so the buffers stay on the call frame and not on the receiver.
+func (d *Demodulator) ProcessChunk(samples []byte, chunkStart int64) []Frame {
+	var (
+		magBuf   []uint16
+		frameBuf [LongFrameBytes]byte
+	)
+
+	return d.processChunkInto(samples, chunkStart, &magBuf, frameBuf[:])
+}
+
+// processChunkInto is the shared body of Process and ProcessChunk.
+// magBufPtr is the address of the caller's reusable magnitude
+// slice — Process points it at d.magBuf so the steady-state hot
+// path stays allocation-free; ProcessChunk points it at a local
+// variable so concurrent callers don't race. frameBuf is the
+// per-call scratch for the phase decoder's single-threaded path;
+// the parallel path allocates one frame buffer per worker.
+func (d *Demodulator) processChunkInto(
+	samples []byte,
+	chunkStart int64,
+	magBufPtr *[]uint16,
+	frameBuf []byte,
+) []Frame {
+	mag := d.magnitudeChunkInto(samples, magBufPtr)
 
 	wallNow := time.Now()
 
@@ -392,25 +430,46 @@ func (d *Demodulator) Process(samples []byte) []Frame {
 
 	workers := int(d.phaseDecodeWorkers.Load())
 	if workers < 2 || len(preambleOffsets) < parallelDecodeMinCandidates {
-		return d.decodeOffsetsSerial(mag, preambleOffsets, chunkStart, wallNow)
+		return d.decodeOffsetsSerialWith(mag, preambleOffsets, chunkStart, wallNow, frameBuf)
 	}
 
 	return d.decodeOffsetsParallel(mag, preambleOffsets, chunkStart, wallNow, workers)
 }
 
+// iqBytesPerSample is the wire size of one IQ sample (one I byte
+// plus one Q byte) on the UC8 / interleaved-uint8 input stream.
+const iqBytesPerSample = 2
+
 // decodeOffsetsSerial is the single-threaded phase-decode path,
 // used when the worker count is 1 or the chunk has too few
-// candidates to amortise goroutine overhead.
+// candidates to amortise goroutine overhead. Uses d.frameBuf for
+// scratch — only safe when Process is the caller (single writer);
+// concurrent paths must go through decodeOffsetsSerialWith with
+// their own buffer.
 func (d *Demodulator) decodeOffsetsSerial(
 	mag []uint16,
 	preambleOffsets []int,
 	chunkStart int64,
 	wallNow time.Time,
 ) []Frame {
+	return d.decodeOffsetsSerialWith(mag, preambleOffsets, chunkStart, wallNow, d.frameBuf[:])
+}
+
+// decodeOffsetsSerialWith is the position-explicit variant of
+// decodeOffsetsSerial that takes a caller-owned scratch buffer.
+// ProcessChunk and any future concurrent caller pass their own
+// buffer here so no two callers share d.frameBuf.
+func (d *Demodulator) decodeOffsetsSerialWith(
+	mag []uint16,
+	preambleOffsets []int,
+	chunkStart int64,
+	wallNow time.Time,
+	frameBuf []byte,
+) []Frame {
 	frames := make([]Frame, 0, len(preambleOffsets))
 
 	for _, preambleOffset := range preambleOffsets {
-		frame, ok := d.tryDecodeFrame(mag, preambleOffset, chunkStart, wallNow)
+		frame, ok := d.tryDecodeFrameWith(mag, preambleOffset, chunkStart, wallNow, frameBuf)
 		if !ok {
 			continue
 		}
@@ -504,25 +563,28 @@ func (d *Demodulator) findPreambleOffsets(mag []uint16) []int {
 	return offsets
 }
 
-// magnitudeChunk converts the interleaved IQ stream into a
-// magnitude slice using the package-level LUT. Reuses magBuf
-// across calls so steady-state Processing allocates nothing on
-// the hot path.
-func (d *Demodulator) magnitudeChunk(samples []byte) []uint16 {
-	pairs := len(samples) / 2
+// magnitudeChunkInto converts the interleaved IQ stream into a
+// magnitude slice using the package-level LUT. The caller passes
+// the address of its reusable magnitude buffer; the buffer is
+// grown in place when the chunk is bigger than its current capacity.
+// Process points buf at d.magBuf to amortise allocations across
+// the steady-state hot path; ProcessChunk points buf at a stack-
+// local slice so concurrent calls don't race on the receiver field.
+func (*Demodulator) magnitudeChunkInto(samples []byte, buf *[]uint16) []uint16 {
+	pairs := len(samples) / iqBytesPerSample
 
-	if cap(d.magBuf) < pairs {
-		d.magBuf = make([]uint16, pairs)
+	if cap(*buf) < pairs {
+		*buf = make([]uint16, pairs)
 	} else {
-		d.magBuf = d.magBuf[:pairs]
+		*buf = (*buf)[:pairs]
 	}
 
-	written := MagnitudeBuffer(samples, d.magBuf)
+	written := MagnitudeBuffer(samples, *buf)
 
-	return d.magBuf[:written]
+	return (*buf)[:written]
 }
 
-// tryDecodeFrame turns a preamble candidate into a Frame, or
+// tryDecodeFrameWith turns a preamble candidate into a Frame, or
 // returns ok=false when the chunk doesn't carry enough samples
 // to recover the data.
 //
@@ -536,19 +598,12 @@ func (d *Demodulator) magnitudeChunk(samples []byte) []uint16 {
 // the addressed-aircraft ICAO overlay falls in this bucket), we
 // fall back to phase 0 as a best-effort default.
 //
-// The phase loop is allocation-free: per-phase work reuses
-// d.frameBuf. Only the chosen result allocates a fresh Bytes slice
-// for the returned Frame.
-func (d *Demodulator) tryDecodeFrame(mag []uint16, preambleOffset int, chunkStart int64, wall time.Time) (Frame, bool) {
-	return d.tryDecodeFrameWith(mag, preambleOffset, chunkStart, wall, d.frameBuf[:])
-}
-
-// tryDecodeFrameWith is the underlying decode routine, parameterised
-// on the per-call scratch buffer instead of using d.frameBuf. The
-// single-threaded Process path passes d.frameBuf (back-compat,
-// allocation-free); the parallel Process path passes one buffer
-// per worker so concurrent decodes don't race on the same scratch.
-// Callers must provide a buffer of at least LongFrameBytes (14).
+// The phase loop is allocation-free: per-phase work reuses the
+// caller-provided frameBuf. Only the chosen result allocates a
+// fresh Bytes slice for the returned Frame. frameBuf must have
+// length >= LongFrameBytes (14); the Process-side call sites pass
+// either d.frameBuf (single-threaded) or a per-worker buffer
+// (parallel) so concurrent decodes don't race.
 func (d *Demodulator) tryDecodeFrameWith(
 	mag []uint16,
 	preambleOffset int,

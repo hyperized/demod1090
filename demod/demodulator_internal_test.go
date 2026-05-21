@@ -2,6 +2,7 @@ package demod
 
 import (
 	"bytes"
+	"sync"
 	"testing"
 	"time"
 )
@@ -889,6 +890,90 @@ func TestPreambleCandidatesAccumulates(t *testing.T) {
 	if demod.PreambleCandidates() < before {
 		t.Errorf("PreambleCandidates went backwards: %d → %d", before, demod.PreambleCandidates())
 	}
+}
+
+// TestProcessChunkMatchesProcess pins the new position-explicit
+// API's parity with the original single-writer Process: feeding
+// the same IQ stream through both paths must yield byte-identical
+// frames with identical metadata. ProcessChunk is the entry point
+// for the streaming tile pipeline; if it ever diverges from
+// Process the in-situ recall on parallel runs would silently drift
+// from what the single-threaded path produced.
+func TestProcessChunkMatchesProcess(t *testing.T) {
+	t.Parallel()
+
+	df17Body := []byte{0b1000_1000, 0x40, 0x62, 0x1D, 0x58, 0xC3, 0x82, 0xD6, 0x90, 0xC8, 0xAC}
+	df11Body := []byte{0b0101_1000, 0xCA, 0xFE, 0x42}
+
+	df17Msg := AppendCRC24(df17Body)
+	df11Msg := AppendCRC24(df11Body)
+
+	plant := [][]byte{df17Msg, df11Msg, df17Msg, df11Msg, df17Msg, df11Msg}
+
+	mag := make([]uint16, 0, len(plant)*256)
+	for _, msg := range plant {
+		mag = append(mag, synthFrame(msg, 30, 60)...)
+	}
+
+	stream := synthIQ(mag)
+
+	serial := New().Process(stream)
+
+	chunkProc := New()
+	parallel := chunkProc.ProcessChunk(stream, 0)
+
+	if len(parallel) != len(serial) {
+		t.Fatalf("ProcessChunk frame count = %d, Process = %d", len(parallel), len(serial))
+	}
+
+	for idx := range serial {
+		if !bytes.Equal(parallel[idx].Bytes, serial[idx].Bytes) {
+			t.Errorf("frame[%d] bytes differ: chunk=%x process=%x", idx, parallel[idx].Bytes, serial[idx].Bytes)
+		}
+
+		if parallel[idx].SampleTime != serial[idx].SampleTime {
+			t.Errorf("frame[%d] SampleTime: chunk=%d process=%d",
+				idx, parallel[idx].SampleTime, serial[idx].SampleTime)
+		}
+
+		if parallel[idx].DF != serial[idx].DF {
+			t.Errorf("frame[%d] DF: chunk=%d process=%d", idx, parallel[idx].DF, serial[idx].DF)
+		}
+	}
+}
+
+// TestProcessChunkConcurrentSafe checks that ProcessChunk is safe
+// to call from multiple goroutines on the same Demodulator. The
+// pipeline driver relies on this; if d.frameBuf or d.magBuf leak
+// into the parallel path the race detector flags it.
+func TestProcessChunkConcurrentSafe(t *testing.T) {
+	t.Parallel()
+
+	df17Msg := AppendCRC24([]byte{0b1000_1000, 0x40, 0x62, 0x1D, 0x58, 0xC3, 0x82, 0xD6, 0x90, 0xC8, 0xAC})
+
+	mag := synthFrame(df17Msg, 30, 60)
+	stream := synthIQ(mag)
+
+	dem := New()
+
+	const concurrent = 16
+
+	var waitGroup sync.WaitGroup
+
+	for chunkID := range concurrent {
+		waitGroup.Add(1)
+
+		go func(chunkStart int64) {
+			defer waitGroup.Done()
+
+			frames := dem.ProcessChunk(stream, chunkStart)
+			if len(frames) == 0 {
+				t.Errorf("chunk %d: ProcessChunk emitted no frames", chunkStart)
+			}
+		}(int64(chunkID) * int64(len(stream)/iqBytesPerSample))
+	}
+
+	waitGroup.Wait()
 }
 
 // TestDecodeOffsetsParallelMatchesSerial pins the multi-threaded
