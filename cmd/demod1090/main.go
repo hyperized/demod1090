@@ -65,6 +65,7 @@ type config struct {
 	permissivePreambleRatio int
 	matchedPreamble         bool
 	matchedPreambleRatio    int
+	phaseDecodeWorkers      int
 	tui                     bool
 
 	captureIQPath string
@@ -318,6 +319,12 @@ func registerPreambleFlags(flagSet *flag.FlagSet, cfg *config) {
 	flagSet.IntVar(&cfg.matchedPreambleRatio, "matched-preamble-ratio", 0,
 		"override the matched-filter per-sample-average pulse:gap ratio. 0 = use the "+
 			"library default (currently 2). Has no effect without --matched-preamble.")
+	flagSet.IntVar(&cfg.phaseDecodeWorkers, "phase-decode-workers", 0,
+		"number of goroutines that share the per-chunk phase-decode workload. 0 = "+
+			"library default (= runtime.NumCPU() at startup). 1 keeps the historical "+
+			"single-threaded path (no goroutine overhead). On a Pi 4 (4 cores) leave "+
+			"at the default for the matched-filter pipeline, drop to 3 when one core "+
+			"is reserved for a downstream BEAST server.")
 }
 
 // validatePreambleRatios checks the numeric preamble-ratio flags.
@@ -336,6 +343,14 @@ func validatePreambleRatios(cfg config, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr,
 			"demod1090: --matched-preamble-ratio must be >= 0 (0 keeps library default), got %d\n",
 			cfg.matchedPreambleRatio)
+
+		return 2
+	}
+
+	if cfg.phaseDecodeWorkers < 0 {
+		_, _ = fmt.Fprintf(stderr,
+			"demod1090: --phase-decode-workers must be >= 0 (0 keeps library default), got %d\n",
+			cfg.phaseDecodeWorkers)
 
 		return 2
 	}
@@ -456,7 +471,7 @@ func replayStream(ctx context.Context, cfg config, stdout, stderr io.Writer) int
 // --permissive-preamble). Pulled out so runStream and
 // replayStream stay in sync without copy-paste drift.
 func buildDemodOptions(cfg config) []demod.Option {
-	const maxOpts = 6 // rate + correction + permissive + permissive-ratio + matched + matched-ratio
+	const maxOpts = 7 // rate + correction + permissive + permissive-ratio + matched + matched-ratio + workers
 
 	opts := make([]demod.Option, 0, maxOpts)
 	opts = append(opts, demod.WithSampleRate(cfg.sampleRateHz))
@@ -483,6 +498,10 @@ func buildDemodOptions(cfg config) []demod.Option {
 		//nolint:gosec // CLI flag is range-checked in parseConfig.
 		ratio := uint32(cfg.matchedPreambleRatio)
 		opts = append(opts, demod.WithMatchedPreambleRatio(ratio))
+	}
+
+	if cfg.phaseDecodeWorkers > 0 {
+		opts = append(opts, demod.WithPhaseDecodeWorkers(cfg.phaseDecodeWorkers))
 	}
 
 	return opts

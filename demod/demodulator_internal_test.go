@@ -1,7 +1,9 @@
 package demod
 
 import (
+	"bytes"
 	"testing"
+	"time"
 )
 
 // synthIQAtMagnitude produces an IQ byte pair whose magnitude
@@ -886,5 +888,101 @@ func TestPreambleCandidatesAccumulates(t *testing.T) {
 
 	if demod.PreambleCandidates() < before {
 		t.Errorf("PreambleCandidates went backwards: %d → %d", before, demod.PreambleCandidates())
+	}
+}
+
+// TestDecodeOffsetsParallelMatchesSerial pins the multi-threaded
+// phase decoder's correctness: across a fixture with multiple
+// real preambles, the parallel-worker path must produce the same
+// frames (count, ordering, byte content, CRC, metadata) as the
+// single-threaded path. Decoding is a pure function of the
+// (mag, offset, chunkStart, wall) tuple plus the ICAO cache; with
+// EC off and clean-CRC fixtures, the cache stays empty and the
+// only remaining nondeterminism would be worker scheduling — which
+// must not be observable in the frame set.
+//
+// Calls decodeOffsetsSerial / decodeOffsetsParallel directly so
+// the test exercises the parallel path without having to push past
+// parallelDecodeMinCandidates with a huge fixture.
+func TestDecodeOffsetsParallelMatchesSerial(t *testing.T) {
+	t.Parallel()
+
+	// Build a long magnitude buffer with several clean DF 17 and
+	// DF 11 frames spaced apart so the scanner emits one preamble
+	// per planted frame.
+	df17Body := []byte{0b1000_1000, 0x40, 0x62, 0x1D, 0x58, 0xC3, 0x82, 0xD6, 0x90, 0xC8, 0xAC}
+	df11Body := []byte{0b0101_1000, 0xCA, 0xFE, 0x42}
+
+	df17Msg := AppendCRC24(df17Body)
+	df11Msg := AppendCRC24(df11Body)
+
+	plant := []struct {
+		msg []byte
+	}{
+		{df17Msg}, {df11Msg}, {df17Msg}, {df11Msg},
+		{df17Msg}, {df11Msg}, {df17Msg}, {df11Msg},
+	}
+
+	const (
+		leadSilence = 50
+		gap         = 80
+	)
+
+	mag := make([]uint16, 0, len(plant)*(leadSilence+preambleWindow+gap+200))
+
+	for _, p := range plant {
+		seg := synthFrame(p.msg, leadSilence, gap)
+		mag = append(mag, seg...)
+	}
+
+	// Run the matched filter for plenty of candidates (we want
+	// scanner output, not just the planted offsets). Some noise
+	// FPs are fine — both paths see the same offset slice.
+	demodSerial := New()
+	demodSerial.SetMatchedPreamble(true)
+
+	offsets := FindPreamblesMatchedRatio(mag, DefaultMatchedPreambleRatio)
+	if len(offsets) == 0 {
+		t.Fatal("scanner emitted zero candidates from the fixture; cannot exercise parallel path")
+	}
+
+	const chunkStart int64 = 12345
+
+	wallNow := time.Date(2026, 5, 21, 10, 0, 0, 0, time.UTC)
+
+	serialFrames := demodSerial.decodeOffsetsSerial(mag, offsets, chunkStart, wallNow)
+
+	// Build a fresh Demodulator for the parallel run so the ICAO
+	// cache starts from the same empty state.
+	demodParallel := New()
+	demodParallel.SetMatchedPreamble(true)
+
+	const workers = 4
+
+	parallelFrames := demodParallel.decodeOffsetsParallel(mag, offsets, chunkStart, wallNow, workers)
+
+	if len(parallelFrames) != len(serialFrames) {
+		t.Fatalf("parallel frame count = %d, serial = %d", len(parallelFrames), len(serialFrames))
+	}
+
+	for idx := range serialFrames {
+		gotFrame := parallelFrames[idx]
+		wantFrame := serialFrames[idx]
+
+		if !bytes.Equal(gotFrame.Bytes, wantFrame.Bytes) {
+			t.Errorf("frame[%d] bytes differ: parallel=%x serial=%x", idx, gotFrame.Bytes, wantFrame.Bytes)
+		}
+
+		if gotFrame.SampleTime != wantFrame.SampleTime {
+			t.Errorf("frame[%d] SampleTime: parallel=%d serial=%d", idx, gotFrame.SampleTime, wantFrame.SampleTime)
+		}
+
+		if gotFrame.DF != wantFrame.DF {
+			t.Errorf("frame[%d] DF: parallel=%d serial=%d", idx, gotFrame.DF, wantFrame.DF)
+		}
+
+		if gotFrame.CRC != wantFrame.CRC {
+			t.Errorf("frame[%d] CRC: parallel=%#x serial=%#x", idx, gotFrame.CRC, wantFrame.CRC)
+		}
 	}
 }

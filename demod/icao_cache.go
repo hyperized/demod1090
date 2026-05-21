@@ -1,5 +1,7 @@
 package demod
 
+import "sync"
+
 // ICAO cache
 // ==========
 //
@@ -23,9 +25,12 @@ package demod
 //
 // Membership is checked O(1) via a uint32-keyed map; the entries
 // slice keeps insertion order for eviction. Both structures are
-// kept in sync inside the methods. Demodulator owns one cache;
-// it is not safe for concurrent use, matching the Demodulator's
-// single-producer contract.
+// kept in sync inside the methods. The cache is safe for
+// concurrent access (sync.RWMutex): the multi-threaded phase
+// decoder has N workers learning + looking up ICAOs in parallel.
+// Contention is low because writes happen only on clean DF 17/18
+// frames (rare among candidates); reads dominate but use RLock so
+// they don't serialise.
 
 // icaoCacheCapacity caps the cache size. 1024 ICAOs is enough to
 // hold every aircraft within line-of-sight at a busy site (large
@@ -34,9 +39,11 @@ package demod
 // capacity, so we don't want this much larger than necessary.
 const icaoCacheCapacity = 1024
 
-// icaoCache is a bounded set of recently-seen ICAO addresses.
-// Use newICAOCache to construct one with the default capacity.
+// icaoCache is a bounded, thread-safe set of recently-seen ICAO
+// addresses. Use newICAOCache to construct one with the default
+// capacity.
 type icaoCache struct {
+	mu       sync.RWMutex
 	capacity int
 	entries  []uint32
 	set      map[uint32]struct{}
@@ -55,6 +62,9 @@ func newICAOCache(capacity int) *icaoCache {
 // no-op (we don't promote to MRU — the cache only needs to
 // approximate "recently seen").
 func (c *icaoCache) add(icao uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	if _, exists := c.set[icao]; exists {
 		return
 	}
@@ -72,6 +82,9 @@ func (c *icaoCache) add(icao uint32) {
 
 // contains reports whether icao is in the cache.
 func (c *icaoCache) contains(icao uint32) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
 	_, ok := c.set[icao]
 
 	return ok
@@ -80,5 +93,8 @@ func (c *icaoCache) contains(icao uint32) bool {
 // len reports the current entry count. Useful for tests and for
 // future telemetry.
 func (c *icaoCache) len() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
 	return len(c.entries)
 }

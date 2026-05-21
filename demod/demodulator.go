@@ -1,6 +1,8 @@
 package demod
 
 import (
+	"runtime"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -141,6 +143,34 @@ func WithMatchedPreambleRatio(ratio uint32) Option {
 	}
 
 	return func(d *Demodulator) { d.matchedPreambleRatio.Store(ratio) }
+}
+
+// WithPhaseDecodeWorkers sets the number of goroutines that share
+// the per-chunk phase-decode workload inside Process. Values < 2
+// keep the historical single-threaded path (zero goroutine
+// overhead). Values ≥ 2 split the chunk's preamble candidates into
+// equal-sized batches, each handled by a worker with its own
+// scratch buffer; the workers contend only on the ICAO cache
+// (locked) and atomic counters.
+//
+// Defaults to runtime.NumCPU() at construction time. Sensible
+// override on a contended host is the number of physical cores
+// dedicated to demod (e.g. set to 3 on a Pi 4 when one core is
+// reserved for the BEAST server and downstream filter).
+//
+// At low candidate densities (light traffic, strict detector) the
+// chunk has fewer preamble offsets than workers; Process falls
+// back to a single-threaded path automatically so the goroutine
+// fan-out doesn't make small chunks slower.
+func WithPhaseDecodeWorkers(workers int) Option {
+	if workers < 1 {
+		workers = 1
+	}
+
+	//nolint:gosec // workers clamped to ≥1; callers pass NumCPU-sized counts well within int32.
+	return func(d *Demodulator) {
+		d.phaseDecodeWorkers.Store(int32(workers))
+	}
 }
 
 // WithErrorCorrection enables single-bit Mode S error correction
@@ -289,6 +319,7 @@ type Demodulator struct {
 	permissivePreambleRatio atomic.Uint32
 	matchedPreamble         atomic.Bool
 	matchedPreambleRatio    atomic.Uint32
+	phaseDecodeWorkers      atomic.Int32
 	preambleCandidates      atomic.Uint64
 	icaos                   *icaoCache
 }
@@ -296,7 +327,7 @@ type Demodulator struct {
 // New builds a Demodulator with the given options. Defaults:
 // sample rate 2.4 MS/s (DefaultSampleRateHz), permissive-preamble
 // ratio DefaultPermissivePreambleRatio (used only when the toggle
-// is on).
+// is on), phase-decode workers = runtime.NumCPU().
 func New(opts ...Option) *Demodulator {
 	demod := &Demodulator{
 		sampleRateHz: DefaultSampleRateHz,
@@ -304,6 +335,8 @@ func New(opts ...Option) *Demodulator {
 	}
 	demod.permissivePreambleRatio.Store(DefaultPermissivePreambleRatio)
 	demod.matchedPreambleRatio.Store(DefaultMatchedPreambleRatio)
+	//nolint:gosec // NumCPU returns a positive int well below int32 max.
+	demod.phaseDecodeWorkers.Store(int32(runtime.NumCPU()))
 
 	for _, opt := range opts {
 		opt(demod)
@@ -317,11 +350,29 @@ func New(opts ...Option) *Demodulator {
 // clock without recomputing it themselves.
 func (d *Demodulator) SampleRateHz() uint32 { return d.sampleRateHz }
 
+// parallelDecodeMinCandidates is the candidate-count threshold
+// below which Process stays single-threaded. Spinning up workers
+// costs goroutine creation + WaitGroup overhead; for light traffic
+// (strict detector, low chunk density) the serial path is faster.
+// 64 candidates is roughly one preamble per ms of IQ at 2.4 MS/s
+// — well above any real-world ADS-B density, so any chunk that
+// crosses this is matched-filter-style heavy.
+const parallelDecodeMinCandidates = 64
+
 // Process consumes a chunk of IQ samples and returns every
 // Mode S frame whose preamble landed inside this chunk and
 // whose data bits also fit. Frames straddling chunk boundaries
 // are skipped — that's a rare loss; tightening it requires a
 // rolling tail buffer between calls and is left as a follow-up.
+//
+// When phaseDecodeWorkers ≥ 2 AND the chunk has at least
+// parallelDecodeMinCandidates preambles, the per-candidate phase-
+// decode work is split into worker-count batches and run in
+// parallel; each worker carries its own scratch buffer so they
+// don't race on d.frameBuf. The returned slice is in scan order
+// (ascending SampleTime) because the workers consume contiguous
+// slices of preambleOffsets — concatenating their results in
+// worker order preserves the order.
 //
 // The returned slice is freshly allocated; callers may retain
 // it. The Frame.Bytes slices are also fresh — safe to keep
@@ -339,6 +390,23 @@ func (d *Demodulator) Process(samples []byte) []Frame {
 		return nil
 	}
 
+	workers := int(d.phaseDecodeWorkers.Load())
+	if workers < 2 || len(preambleOffsets) < parallelDecodeMinCandidates {
+		return d.decodeOffsetsSerial(mag, preambleOffsets, chunkStart, wallNow)
+	}
+
+	return d.decodeOffsetsParallel(mag, preambleOffsets, chunkStart, wallNow, workers)
+}
+
+// decodeOffsetsSerial is the single-threaded phase-decode path,
+// used when the worker count is 1 or the chunk has too few
+// candidates to amortise goroutine overhead.
+func (d *Demodulator) decodeOffsetsSerial(
+	mag []uint16,
+	preambleOffsets []int,
+	chunkStart int64,
+	wallNow time.Time,
+) []Frame {
 	frames := make([]Frame, 0, len(preambleOffsets))
 
 	for _, preambleOffset := range preambleOffsets {
@@ -348,6 +416,70 @@ func (d *Demodulator) Process(samples []byte) []Frame {
 		}
 
 		frames = append(frames, frame)
+	}
+
+	return frames
+}
+
+// decodeOffsetsParallel splits preambleOffsets across `workers`
+// goroutines, each handling a contiguous slice with its own scratch
+// buffer. Concatenating per-worker results preserves the natural
+// scan-order (ascending preamble offset → ascending SampleTime).
+func (d *Demodulator) decodeOffsetsParallel(
+	mag []uint16,
+	preambleOffsets []int,
+	chunkStart int64,
+	wallNow time.Time,
+	workers int,
+) []Frame {
+	if workers > len(preambleOffsets) {
+		workers = len(preambleOffsets)
+	}
+
+	results := make([][]Frame, workers)
+	batchSize := (len(preambleOffsets) + workers - 1) / workers
+
+	var waitGroup sync.WaitGroup
+
+	for workerID := range workers {
+		batchStart := workerID * batchSize
+
+		batchEnd := min(batchStart+batchSize, len(preambleOffsets))
+		if batchStart >= batchEnd {
+			break
+		}
+
+		waitGroup.Add(1)
+
+		go func(workerID, batchStart, batchEnd int) {
+			defer waitGroup.Done()
+
+			frameBuf := make([]byte, LongFrameBytes)
+			local := make([]Frame, 0, batchEnd-batchStart)
+
+			for _, preambleOffset := range preambleOffsets[batchStart:batchEnd] {
+				frame, ok := d.tryDecodeFrameWith(mag, preambleOffset, chunkStart, wallNow, frameBuf)
+				if !ok {
+					continue
+				}
+
+				local = append(local, frame)
+			}
+
+			results[workerID] = local
+		}(workerID, batchStart, batchEnd)
+	}
+
+	waitGroup.Wait()
+
+	total := 0
+	for _, batch := range results {
+		total += len(batch)
+	}
+
+	frames := make([]Frame, 0, total)
+	for _, batch := range results {
+		frames = append(frames, batch...)
 	}
 
 	return frames
@@ -408,6 +540,22 @@ func (d *Demodulator) magnitudeChunk(samples []byte) []uint16 {
 // d.frameBuf. Only the chosen result allocates a fresh Bytes slice
 // for the returned Frame.
 func (d *Demodulator) tryDecodeFrame(mag []uint16, preambleOffset int, chunkStart int64, wall time.Time) (Frame, bool) {
+	return d.tryDecodeFrameWith(mag, preambleOffset, chunkStart, wall, d.frameBuf[:])
+}
+
+// tryDecodeFrameWith is the underlying decode routine, parameterised
+// on the per-call scratch buffer instead of using d.frameBuf. The
+// single-threaded Process path passes d.frameBuf (back-compat,
+// allocation-free); the parallel Process path passes one buffer
+// per worker so concurrent decodes don't race on the same scratch.
+// Callers must provide a buffer of at least LongFrameBytes (14).
+func (d *Demodulator) tryDecodeFrameWith(
+	mag []uint16,
+	preambleOffset int,
+	chunkStart int64,
+	wall time.Time,
+	frameBuf []byte,
+) (Frame, bool) {
 	dataStart := preambleOffset + dataStartSampleOffset
 
 	if dataStart+MinSamplesForBits(BitsPerByte) > len(mag) {
@@ -463,7 +611,7 @@ func (d *Demodulator) tryDecodeFrame(mag []uint16, preambleOffset int, chunkStar
 			continue
 		}
 
-		scratch := d.frameBuf[:frameBytes]
+		scratch := frameBuf[:frameBytes]
 		decodeBitsPhaseInto(scratch, mag, dataStart, frameBits, phaseSubTicks)
 
 		residual := CRC24(scratch)
