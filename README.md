@@ -2,51 +2,7 @@
 
 Pure Go RTL-SDR + 1090 MHz Mode S / ADS-B demodulator.
 
-`demod1090` owns the radio-to-bits stack: USB → IQ samples → demodulated, CRC-validated Mode S frames. Frame *decoding* (DF parsing, CPR, callsigns, altitude, squawk) is out of scope here; it lives in a separate project paired with this one.
-
-## Status
-
-End-to-end pipeline working on real hardware: enumerate → init → tune → stream → demodulate → emit valid Mode S frames. Hardware-validated on a uConsole + Realtek RTL2838 (R820T) over usbfs.
-
-- **Done**
-  - Project scaffolding (module, CI, lint, license).
-  - `sdr.Receiver` public API with functional options and typed error sentinels.
-  - Linux usbfs backend: sysfs enumeration (handles real symlink layout), USB interface claim, descriptive error messages with recovery hints.
-  - RTL2832U register read/write primitives over `USBDEVFS_CONTROL`.
-  - RTL2832U baseband init sequence (FIR pre-packed at init, AGC, Zero-IF, etc.) and stream-arm (`ResetSampleBuffer`: EPA_CTL halt+run + demod page-0 sync trigger).
-  - `SetSampleRate` with valid-range and gap validation.
-  - `Tuner` interface (`SetFreq` + per-stage gain methods) + `SetCenterFreq` delegation.
-  - R820T / R860 tuner driver: strict chip-ID gate (R0 = 0x96 per datasheet §6 Read Mode), seed register table written in chunked I²C transactions (8-byte cap), PLL synthesis (band selection + integer-N + 16-bit sigma-delta fractional), per-band setMux front-end configuration, per-stage gain control (LNA / Mixer / VGA in both manual and auto modes).
-  - End-to-end `Open` flow: enumerate → claim → chip init → sample rate → tuner detect+init → centre-frequency lock → tuner gain → sample-buffer arm.
-  - Bulk-read URB ring with EINTR-safe REAPURB: lazy-start on first `Read`, ring of 32 × 16 KiB URBs, drop-oldest backpressure with a dropped-chunk counter exposed on `Receiver.DroppedSampleChunks`.
-  - I/Q magnitude LUT (256×256 → uint16 at package init).
-  - Mode S preamble detector at 2.4 MS/s (4-pulse pattern matcher).
-  - PPM bit demod with exact 12/5 sample-per-bit ratio arithmetic.
-  - DF / frame-length classifier and Mode S CRC-24 with self-cancelling parity.
-  - `Demodulator.Process(iq) []Frame` orchestrator: magnitude → preamble → bits → CRC.
-  - Mode-S Beast wire-format encoder.
-  - `cmd/demod1090` end-to-end pipeline: `sdr.Open` → `demod.New` → read/process loop → hex (default) or Beast (`--beast`) output, with Ctrl-C / SIGTERM clean shutdown (~10 ms).
-  - `Receiver.SignalStats()` — read the chip's analogue AGC state (RTL2832U datasheet §8.1.5: `if_agc_val` / `rf_agc_val` / `aagc_lock` on demod page 3). Useful as a diagnostic and as the metric for auto-tune.
-  - `Receiver.AutoTuneGain(ctx, opts)` + `WithAutoGain()` Option + `--auto-gain` CLI flag: closed-loop gain search that pins Mixer + VGA at maximum and walks LNA down until the chip's IF AGC stops demanding aggressive attenuation. Hardware-validated: 13–53× more frames per 30 s than librtlsdr's canonical `--gain 49.6` ladder on both passive and SAW+LNA-inline antenna chains.
-  - `--probe-stats` diagnostic mode: open device, sample averaged signal stats over ~500 ms, print to stderr, exit. No streaming — for quickly characterising the RF chain at a given gain config.
-  - R860 IF channel-filter API: `WithIFBandwidth(coarse, fine)`, `WithIFHighPass(code)`, `WithFilterExt(enable)` plus `--if-bw-coarse / --if-bw-fine / --if-hpf / --filter-ext` CLI flags. Defaults to the chip's init seed (librtlsdr's `FILT_BW=narrow, FILT_CODE=6`), which is empirically near-optimal for Mode S; the flags are opt-in for users wanting to chase the last few %.
-  - Bias-tee toggle for powering external LNAs/filters from the antenna port: `WithBiasTee(enable)` plus `--bias-tee` CLI flag. Default is to leave the chip at boot state.
-  - Mode S single-bit error correction (`demod.WithErrorCorrection()` / `--error-correction`): a stateless `CorrectSingleBitError` primitive plus pipeline wiring covering DF 11 (zero overlay), DF 17/18 (AA-extraction + ICAO-cache fallback), and DF 0/4/5/16/20/21 (cache-only). The per-Demodulator ICAO cache is FIFO-bounded at 1024 entries and populated only when a clean DF 17/18 frame's residual matches its own AA. Corrected frames carry `Frame.Errors > 0`; the hex output annotates them with ` !errors=N`.
-  - Shape-aware permissive preamble detector (`demod.WithPermissivePreamble()` / `--permissive-preamble`): replaces strict's all-pairs `minHigh > maxLow` veto with a per-edge structural test (each pulse sample must outshine its directly adjacent gap samples), keeping the same 4× average-ratio floor. Pair with `--error-correction` to feed the correction path more candidates without flooding output with random-CRC noise.
-  - IQ capture / replay (`--capture-iq` / `--replay-iq`): write the raw interleaved uint8 IQ stream to a file while live streaming, or replay a captured file (rtl_sdr / dump1090 `--ifile` compatible) instead of opening a USB device. Lets demod options be A/B-tested deterministically against an identical input.
-  - TCXO ppm correction (`sdr.WithFrequencyCorrection(ppm)` / `--ppm`): trims the chip's effective reference crystal so both `rsamp_ratio` (sample rate) and the R860 PLL (centre frequency) compensate for a drifty TCXO. Clamped to ±1000 ppm to match librtlsdr's `rtlsdr_set_freq_correction` range.
-  - Mode-S Beast TCP fanout server (`beastsrv` package + `--beast-listen ADDR`): non-blocking publish from the demod hot path, per-client bounded buffers, per-client writer goroutines, drop-on-slow-client policy so one stalled consumer never backpressures the others. Stdlib `net` only, no third-party deps.
-  - Runtime-mutable demodulator toggles: `Demodulator.SetPermissivePreamble(bool)` / `SetErrorCorrection(bool)` (plus matching getters) so a TUI can flip the detector / correction path while another goroutine is in `Process`. The fields are atomic; `Process` itself stays single-writer.
-  - Per-demodulator preamble-candidate counter: `Demodulator.PreambleCandidates() uint64`. The detector-yield ratio (frames out / preamble candidates) is the headline diagnostic for `--permissive-preamble` tuning and is what the `--tui` mode plots in the header.
-  - `--tui` mode: live in-app TUI showing per-DF frame counts, single-bit-correction yield, preamble→frame ratio, scrolling recent-frames stream, and live keybind toggles `p` (permissive), `e` (error-correction), `r` (reset). On a real SDR it also exposes manual gain (`l/L m/M v/V b`), a one-shot LNA auto-tune (`a`) and a 3D LNA × Mix × VGA sweep (`s`). Both walkers optimise **decoded DF17/18-valid frames per second** — a directly-meaningful metric, unlike the sat-based walks in the rtl-probe TUI. Mutually exclusive with `--beast`, `--beast-listen`, `--decode`, `--capture-iq`.
-  - `--auto-sweep` daemon-mode preflight: runs the same 3D yield sweep before entering the BEAST emit loop and applies the winning cell. ~96 s startup cost; mutually exclusive with `--auto-gain` and `--replay-iq`. Backed by the shared `github.com/hyperized/demod1090/sweep` package so other ADSB consumers (e.g. uAirwaves) can reuse the algorithm.
-  - `sweep` package (`github.com/hyperized/demod1090/sweep`): public, library-style 3D gain sweep. `sweep.Run(ctx, rcv, processor, cfg, metrics, logger)` walks the configured grid, scores cells by `Metrics.df17Valid` deltas, returns the winning `Result`. The Receiver interface is the subset of `*rtl2832u.Receiver` needed (Read + Set{LNA,Mixer,VGA}Gain); Processor is the subset of `*demod.Demodulator` (Process). uAirwaves wires its own ADSB stream into the same package, optimising the same metric.
-  - Matched-filter preamble detector (`demod.WithMatchedPreamble()` / `--matched-preamble`): magnitude-domain cross-correlation with the +1/-1 Mode S preamble template, plus a 3-of-4 per-pulse-pair structural veto that rejects noise false-positives without sacrificing the matched filter's textbook tolerance for one weak/missing pulse. Tunable ratio via `--matched-preamble-ratio` (default 2; drop to 1 for maximum recall at higher decode cost).
-  - First-byte DF bail-out in the phase decoder: candidates whose first-byte probe decodes to a Mode S Downlink Format the spec leaves reserved (1, 2, 3, 6, 7, 8, 9, 10, 12, 13, 14, 15, 23) skip the remaining bit decode + CRC24 + correction round. Cuts ~40 % of noise candidates with zero recall cost.
-  - Streaming tile pipeline (`cmd/demod1090/pipeline.go`): the IQ stream is sliced into 1 KiB scan tiles + 1 KiB lookahead bytes by a producer goroutine, processed concurrently by N worker goroutines (`--phase-decode-workers`, default `runtime.NumCPU()`), and re-ordered by sequence number before emit. Each worker holds its own `demod.ChunkScratch` so per-tile work allocates nothing in steady state. Saturates all 4 cores on a Pi 4. Tile-boundary frame-loss is eliminated by the lookahead: preambles found at the tail of a tile decode in place using the lookahead bytes.
-  - Lock-free ICAO cache: the EC path's hot lookup (`icaoCache.contains` is called up to 112× per CRC-failing candidate) is wait-free via an `atomic.Pointer[icaoSnapshot]` + immutable map. Writes serialise on a `sync.Mutex` and build a fresh snapshot. Eliminated ~24 % of total Pi 4 CPU that the previous `sync.RWMutex` variant spent on the reader-count atomic ping-ponging across cores.
-  - Precomputed bit-half partition table: the per-bit PPM classifier's integer-division math is hoisted into a 112 × 6 lookup of sample indices pre-split by which-half-of-the-bit-window they fall in. Replaces `~4` integer divisions per bit (called 672 × candidate-count times in the matched-r1 pipeline) with one cache-line load + two short index walks. Portable Go; no SIMD intrinsics.
-  - `--cpuprofile <path>` flag: writes a `runtime/pprof` CPU profile for the lifetime of the process. Analyse the dump locally with `go tool pprof`. Useful for diagnosing wall-time bottlenecks on the deployment host without re-instrumenting.
+`demod1090` owns the radio-to-bits stack: USB → IQ samples → demodulated, CRC-validated Mode S frames. Frame *decoding* (DF parsing, CPR, callsigns, altitude, squawk) is out of scope here; it lives in the paired [`hyperized/modes`](https://github.com/hyperized/modes) project.
 
 ## Scope
 
