@@ -392,18 +392,74 @@ func (d *Demodulator) Process(samples []byte) []Frame {
 // Demodulator concurrently (subject only to the icaoCache's
 // internal lock, which is RWMutex-protected).
 //
-// Use ProcessChunk to feed the streaming tile pipeline. Use
-// Process for back-compat single-writer paths (TUI, single-thread
-// debug). Per-call scratch is freshly allocated; the hot-path
-// reuse Process gets out of d.magBuf is intentionally absent here
-// so the buffers stay on the call frame and not on the receiver.
+// Use ProcessChunk for ad-hoc position-explicit calls (tests,
+// single-shot decoding). Steady-state streaming callers should
+// prefer ProcessChunkWith — it reuses the caller's scratch
+// buffers across calls so per-chunk allocations drop to zero.
+//
+// Per-call scratch is freshly allocated; the hot-path reuse
+// Process gets out of d.magBuf is intentionally absent here so
+// the buffers stay on the call frame and not on the receiver.
 func (d *Demodulator) ProcessChunk(samples []byte, chunkStart int64) []Frame {
-	var (
-		magBuf   []uint16
-		frameBuf [LongFrameBytes]byte
-	)
+	var scratch ChunkScratch
 
-	return d.processChunkInto(samples, chunkStart, &magBuf, frameBuf[:])
+	return d.ProcessChunkWith(samples, chunkStart, 0, &scratch)
+}
+
+// ChunkScratch holds the per-call scratch buffers ProcessChunkWith
+// uses. Long-running callers (e.g. streaming tile pipeline workers)
+// allocate one ChunkScratch up front and reuse it across calls so
+// steady-state per-chunk allocations are zero; ad-hoc callers can
+// also use ProcessChunk, which constructs a one-shot ChunkScratch
+// internally.
+//
+// Not safe for concurrent use — one ChunkScratch per goroutine.
+type ChunkScratch struct {
+	magBuf   []uint16
+	frameBuf [LongFrameBytes]byte
+}
+
+// ProcessChunkWith is the position-explicit, scratch-reusing,
+// single-threaded variant of Process. The streaming tile pipeline
+// uses this from N parallel goroutines, each holding its own
+// ChunkScratch; no two goroutines share scratch state, and the
+// per-call phase-decoder fan-out (the within-chunk MT path) is
+// bypassed since the caller is already parallelising at a higher
+// level — running two layers of worker pools would just fight
+// over the same cores.
+//
+// scanSamples bounds the preamble scanner: only preambles whose
+// start offset is < scanSamples are emitted, even when the full
+// `samples` buffer extends past that. Pass 0 to scan the entire
+// buffer (the default, used by ProcessChunk callers that have no
+// look-ahead). The streaming pipeline passes the per-tile sample
+// count so the look-ahead bytes are decode-only and not re-
+// scanned by the next tile.
+//
+// Concurrent calls on the same Demodulator are safe — every
+// shared mutable field (icaoCache, atomic counters) is either
+// lock-protected or atomic.
+func (d *Demodulator) ProcessChunkWith(
+	samples []byte,
+	chunkStart int64,
+	scanSamples int,
+	scratch *ChunkScratch,
+) []Frame {
+	mag := d.magnitudeChunkInto(samples, &scratch.magBuf)
+
+	scanMag := mag
+	if scanSamples > 0 && scanSamples < len(mag) {
+		scanMag = mag[:scanSamples]
+	}
+
+	preambleOffsets := d.findPreambleOffsets(scanMag)
+	if len(preambleOffsets) == 0 {
+		return nil
+	}
+
+	wallNow := time.Now()
+
+	return d.decodeOffsetsSerialWith(mag, preambleOffsets, chunkStart, wallNow, scratch.frameBuf[:])
 }
 
 // processChunkInto is the shared body of Process and ProcessChunk.

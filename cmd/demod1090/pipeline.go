@@ -252,32 +252,29 @@ func pipelineProducer(
 }
 
 // pipelineWorker pulls jobs off the channel, runs each through
-// demod.ProcessChunk, trims out preambles whose SampleTime lies
-// past the tile's scan area (those belong to the next tile and
-// will be picked up by it), and sends the remaining frames to
-// the result channel.
+// demod.ProcessChunkWith with the tile's scan-area limit, and
+// sends the resulting frames to the result channel.
+//
+// The worker holds one ChunkScratch across all its jobs — the
+// magBuf and frameBuf are reused tile-to-tile so per-tile work
+// allocates nothing in steady state (after the magBuf grows to
+// the tile-buffer size on the first job).
+//
+// scanSamples bounds the scanner to the tile area only: on every
+// tile except the EOF tail, the worker passes pipelineSamplesPerTile
+// so the look-ahead bytes are decode-only and not re-scanned by
+// the next tile. The EOF tail passes 0 (scan everything) since
+// it has no next tile to recover lookahead-area preambles.
 func pipelineWorker(dem *demod.Demodulator, jobs <-chan pipelineJob, results chan<- pipelineResult) {
+	var scratch demod.ChunkScratch
+
 	for job := range jobs {
-		frames := dem.ProcessChunk(job.samples, job.chunkStart)
-
-		// On every tile except the EOF tail, drop preambles found
-		// in the look-ahead area — the next tile is their owner.
-		// The EOF tile has no next tile, so we keep everything we
-		// found; preambles whose frames don't fit in the remaining
-		// samples are already discarded inside the phase decoder.
-		if !job.lastTile {
-			scanCutoff := job.chunkStart + int64(pipelineSamplesPerTile)
-
-			trimmed := frames[:0]
-			for _, frame := range frames {
-				if frame.SampleTime < scanCutoff {
-					trimmed = append(trimmed, frame)
-				}
-			}
-
-			frames = trimmed
+		scanSamples := pipelineSamplesPerTile
+		if job.lastTile {
+			scanSamples = 0
 		}
 
+		frames := dem.ProcessChunkWith(job.samples, job.chunkStart, scanSamples, &scratch)
 		results <- pipelineResult{seq: job.seq, frames: frames}
 	}
 }
