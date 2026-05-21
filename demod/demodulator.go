@@ -456,17 +456,6 @@ func (d *Demodulator) tryDecodeFrame(mag []uint16, preambleOffset int, chunkStar
 			continue
 		}
 
-		// Second-level structural gate: the lower 3 bits of byte 0
-		// carry a per-DF subfield (FS for DF 4/5/20/21, CA for
-		// DF 11/17, CF for DF 18). Reserved subfield values cannot
-		// appear on a real transponder downlink; reject them too.
-		// Layered on top of the DF gate, this catches ~20 % of the
-		// remaining noise candidates without affecting recall on
-		// any real frame.
-		if !IsValidByte0(format, dfProbe[0]) {
-			continue
-		}
-
 		frameBytes := FrameBytesFromDF(format)
 		frameBits := frameBytes * BitsPerByte
 
