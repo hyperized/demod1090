@@ -30,7 +30,7 @@ type preflightFakeRcv struct {
 	lnaCalled atomic.Bool
 }
 
-func (r *preflightFakeRcv) Read(context.Context, []byte) (int, error) { return 0, io.EOF }
+func (*preflightFakeRcv) Read(context.Context, []byte) (int, error) { return 0, io.EOF }
 
 func (r *preflightFakeRcv) SetLNAGain(uint8) error {
 	r.lnaCalled.Store(true)

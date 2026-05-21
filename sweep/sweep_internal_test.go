@@ -26,14 +26,14 @@ func TestMetricsIngestCountsValidExtendedSquitter(t *testing.T) {
 		dfSurveillanceAlt  = 4
 	)
 
-	m := &Metrics{}
+	metrics := &Metrics{}
 
-	m.Ingest(demod.Frame{DF: dfExtendedSquitter, CRC: 0})
-	m.Ingest(demod.Frame{DF: dfNonTransponderES, CRC: 0})
-	m.Ingest(demod.Frame{DF: dfExtendedSquitter, CRC: 0x123456}) // bad CRC
-	m.Ingest(demod.Frame{DF: dfSurveillanceAlt, CRC: 0})         // wrong DF
+	metrics.Ingest(demod.Frame{DF: dfExtendedSquitter, CRC: 0})
+	metrics.Ingest(demod.Frame{DF: dfNonTransponderES, CRC: 0})
+	metrics.Ingest(demod.Frame{DF: dfExtendedSquitter, CRC: 0x123456}) // bad CRC
+	metrics.Ingest(demod.Frame{DF: dfSurveillanceAlt, CRC: 0})         // wrong DF
 
-	if got := m.Snapshot(); got != 2 {
+	if got := metrics.Snapshot(); got != 2 {
 		t.Errorf("Snapshot = %d, want 2", got)
 	}
 }
@@ -209,15 +209,15 @@ func (*readOnlyReceiver) SetVGAGain(uint8) error   { return nil }
 type fakeReceiver struct {
 	chunkedSampler
 
-	mu             sync.Mutex
-	lna, mix, vga  uint8
-	lnaCalls       int
-	mixCalls       int
-	vgaCalls       int
-	forceErr       error
-	metrics        *Metrics
-	yieldByXYZ     map[[3]uint8]uint64
-	armed          atomic.Bool
+	mu            sync.Mutex
+	lna, mix, vga uint8
+	lnaCalls      int
+	mixCalls      int
+	vgaCalls      int
+	forceErr      error
+	metrics       *Metrics
+	yieldByXYZ    map[[3]uint8]uint64
+	armed         atomic.Bool
 }
 
 func newFakeReceiver(metrics *Metrics, yieldByXYZ map[[3]uint8]uint64) *fakeReceiver {
