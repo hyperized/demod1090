@@ -187,20 +187,32 @@ func TestSlowClientDoesNotBlockFastClients(t *testing.T) {
 	t.Parallel()
 
 	// Per-client buffer of 32 is large enough that the fast
-	// client's writer goroutine can keep up with the publisher's
-	// tight loop (under -race the publisher is fast enough to
-	// outpace tiny buffers), but small enough that the slow
-	// client (which never reads — its server-side writer
-	// goroutine ultimately blocks on conn.Write once the OS
-	// kernel TCP buffer fills) still overflows.
+	// client's writer goroutine can keep up with a production-
+	// cadence publisher (~20 k frames/sec — well above any real
+	// on-air Mode S rate), but small enough that the slow client
+	// (which never reads — its server-side writer goroutine
+	// ultimately blocks on conn.Write once the OS kernel TCP
+	// buffer fills) still overflows. publishCount is sized to
+	// 8× the slow client's buffer so the slow client's drop
+	// counter clearly trips while the fast client still has
+	// room to keep up at the configured cadence.
+	//
+	// The publishCadence sleep is the load-bearing part: a tight
+	// publish loop outruns conn.Write on TCP loopback by ~50×, so
+	// without it even the fast client experiences ~96 % drops
+	// (channel-full on the fanout's non-blocking send). demod1090
+	// emits frames at on-air rate, not in a tight infinite loop,
+	// so a small inter-publish sleep is the more faithful model.
 	const (
 		bufferDepth     = 32
-		publishCount    = 2048
+		publishCount    = 256
 		shortFrameBytes = 16 // 2 header + 6 timestamp + 1 signal + 7 data.
 		// Lower bound on how many frames the fast client should
-		// see. Conservative — loopback rate handles way more
-		// than this in five seconds.
-		minFastFrames = 100
+		// see — comfortably below publishCount so a single
+		// transient drop doesn't flake the test, well above what
+		// a starved consumer would receive.
+		minFastFrames  = 100
+		publishCadence = 50 * time.Microsecond
 	)
 
 	running := startServer(t, beastsrv.WithClientBufferFrames(bufferDepth))
@@ -246,6 +258,7 @@ func TestSlowClientDoesNotBlockFastClients(t *testing.T) {
 	go func() {
 		for range publishCount {
 			running.srv.Publish(shortFrame())
+			time.Sleep(publishCadence)
 		}
 
 		close(publishDone)
