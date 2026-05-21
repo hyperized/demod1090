@@ -252,6 +252,50 @@ func TestIsValidModeSDFSpecAssigned(t *testing.T) {
 	}
 }
 
+// TestIsValidByte0PerDFSubfields exhaustively checks every (DF,
+// byte0) pair: candidate is rejected only when DF carries a
+// structural subfield AND the subfield value is reserved by the
+// spec. Anchoring the per-DF tables here so a regression that
+// silently widens an accept set (or drops a valid value) fails
+// the test instead of leaking into in-situ recall.
+func TestIsValidByte0PerDFSubfields(t *testing.T) {
+	t.Parallel()
+
+	// Per-DF "this subfield value is spec-defined" tables. DF
+	// codes not listed here carry message data in bits 2..0 and
+	// accept all 8 values.
+	validFS := map[uint8]bool{0: true, 1: true, 2: true, 3: true, 4: true, 5: true}
+	validCA := map[uint8]bool{0: true, 4: true, 5: true, 6: true, 7: true}
+	validCF := map[uint8]bool{0: true, 1: true, 2: true, 3: true, 4: true, 5: true, 6: true}
+
+	const dfFieldCodes = 32
+
+	for downlinkFormat := range uint8(dfFieldCodes) {
+		for sub := range uint8(8) { //nolint:mnd // 3-bit subfield = 8 values.
+			byte0 := (downlinkFormat << dfShift) | sub
+
+			var want bool
+
+			switch downlinkFormat {
+			case 4, 5, 20, 21: //nolint:mnd // FS-bearing DFs.
+				want = validFS[sub]
+			case 11, 17: //nolint:mnd // CA-bearing DFs.
+				want = validCA[sub]
+			case 18: //nolint:mnd // CF-bearing DF.
+				want = validCF[sub]
+			default:
+				// All other DFs treat byte 0[2:0] as message data.
+				want = true
+			}
+
+			if got := IsValidByte0(downlinkFormat, byte0); got != want {
+				t.Errorf("IsValidByte0(df=%d, byte0=0x%02x) = %v, want %v (subfield=%d)",
+					downlinkFormat, byte0, got, want, sub)
+			}
+		}
+	}
+}
+
 // FuzzDecodeBitsPhase pushes arbitrary magnitude buffers, sample
 // offsets, bit counts, and sub-sample phase shifts through the
 // PPM decoder. The invariants checked: no panic, no out-of-bounds
