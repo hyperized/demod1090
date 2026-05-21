@@ -1,13 +1,25 @@
 # Sample systemd unit for demod1090's BEAST-over-TCP server.
 #
+# Recommended deployment: matched-filter preamble detector at ratio 1
+# with single-bit error correction. The streaming tile pipeline fans
+# the per-tile scan + decode across runtime.NumCPU() goroutines, so
+# this configuration runs at ~0.70x realtime on a Pi 4 (30 % CPU
+# headroom) and delivers +12.1 % unique-aircraft recall over readsb
+# across the 4 reference captures we benchmark against. See the
+# "Performance on Pi 4" section in README.md for the trade-off knobs.
+#
 # Deployment-specific values you will likely change:
 #   - User / Group         — pick whichever account owns the binary
 #                            and has /dev/bus/usb access (plugdev or
 #                            an explicit udev rule).
 #   - WorkingDirectory     — match wherever the binary lives.
 #   - ExecStart            — adjust the listen port and decoder flags
-#                            to taste. The defaults below match the
-#                            common "send everything to clients" setup.
+#                            to taste. To lighten CPU at the cost of
+#                            recall, drop --matched-preamble-ratio to
+#                            2 (~30 s wall on a 90 s capture, ~85 %
+#                            of readsb's aircraft count). To reserve
+#                            cores for downstream consumers on the
+#                            same host, add --phase-decode-workers N.
 #
 # Install:
 #   sudo install -m 0644 demod1090.service /etc/systemd/system/
@@ -25,9 +37,40 @@ Type=simple
 User=ubuntu
 Group=ubuntu
 WorkingDirectory=/home/ubuntu
-ExecStart=/home/ubuntu/demod1090 --beast-listen :30005 --permissive-preamble --error-correction
+
+# --auto-sweep                  3D LNA x Mix x VGA preflight grid, ~96 s
+#                               at startup. Picks the cell that maximises
+#                               DF17/DF18-valid frames/sec. More thorough
+#                               than --auto-gain's single-stage walk —
+#                               worth the 96 s on a daemon that runs for
+#                               hours afterwards. Mutually exclusive with
+#                               --auto-gain and --replay-iq.
+# --matched-preamble            magnitude-domain matched filter with the
+#                               3-of-4 per-pulse-pair structural veto.
+# --matched-preamble-ratio 1    most aggressive recall — beats readsb on
+#                               aircraft count on every reference capture.
+# --error-correction            single-bit recovery via syndrome table +
+#                               opportunistically-learned ICAO cache.
+# --beast-listen :30005         Beast TCP fanout on the conventional
+#                               dump1090 / readsb / tar1090 port.
+ExecStart=/home/ubuntu/demod1090 --auto-sweep --matched-preamble --matched-preamble-ratio 1 --error-correction --beast-listen :30005
+
+# Hex frames on stdout (the binary's default output alongside
+# --beast-listen) would flood the journal at ~1 KiB/s. Drop stdout;
+# downstream consumers get the BEAST stream over TCP, and the radio-
+# driver warnings stay on stderr where systemd-journald captures them
+# with proper severity.
+StandardOutput=null
+StandardError=journal
+
 Restart=on-failure
 RestartSec=2s
+
+# Bound restart-loops: if the unit fails 5 times within a minute (e.g.
+# the USB device is unplugged), give up rather than thrashing.
+# systemctl reset-failed clears the counter when the device returns.
+StartLimitIntervalSec=60s
+StartLimitBurst=5
 
 # Hardening — kept modest because demod1090 needs raw USB access via
 # /dev/bus/usb/* and a TCP listen socket. Anything stricter
