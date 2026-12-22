@@ -802,9 +802,9 @@ func TestRunAutoTuneFailsOnSetterError(t *testing.T) {
 
 	model := newTUIModel(demod.New(), true)
 	gain := &autoTuneFakeGain{
-		stubGainController: stubGainController{forceErr: errTUITest},
-		model:              model,
-		yieldByLNA:         map[uint8]uint64{},
+		forceErr:   errTUITest,
+		model:      model,
+		yieldByLNA: map[uint8]uint64{},
 	}
 
 	runAutoTune(t.Context(), gain, model, fastAutoTuneConfig())
@@ -1227,9 +1227,9 @@ func TestRunSweepFailsOnSetterError(t *testing.T) {
 
 	model := newTUIModel(demod.New(), true)
 	gain := &sweepFakeGain{
-		stubGainController: stubGainController{forceErr: errTUITest},
-		model:              model,
-		yieldByXYZ:         map[[3]uint8]uint64{},
+		forceErr:   errTUITest,
+		model:      model,
+		yieldByXYZ: map[[3]uint8]uint64{},
 	}
 
 	runSweep(t.Context(), gain, model, fastSweepConfig())
