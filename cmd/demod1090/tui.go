@@ -280,12 +280,12 @@ func (m *tuiModel) ingest(frame demod.Frame) {
 func (m *tuiModel) bumpRateBucket(at time.Time) {
 	const buckets = int64(len(m.rateBuckets))
 
-	now := at.Unix()
+	nowSec := at.Unix()
 	if m.lastBucketAt == 0 {
-		m.lastBucketAt = now
+		m.lastBucketAt = nowSec
 	}
 
-	if gap := now - m.lastBucketAt; gap > 0 {
+	if gap := nowSec - m.lastBucketAt; gap > 0 {
 		// Zero the buckets we skipped. Cap at full window so
 		// large gaps don't loop forever.
 		clearCount := min(gap, buckets)
@@ -294,10 +294,10 @@ func (m *tuiModel) bumpRateBucket(at time.Time) {
 			m.rateBuckets[(m.lastBucketAt+i)%buckets] = 0
 		}
 
-		m.lastBucketAt = now
+		m.lastBucketAt = nowSec
 	}
 
-	m.rateBuckets[now%buckets]++
+	m.rateBuckets[nowSec%buckets]++
 }
 
 // appendStream pushes a frame onto the recent-frames ring buffer,
@@ -984,11 +984,11 @@ func renderDFPane(snap tuiSnapshot, width, height int) string {
 
 	for _, df := range dfTracked {
 		count := snap.dfCounts[df]
-		builder.WriteString(formatDFRow(dfLabel(df), count, maxCount, barWidth))
-		builder.WriteByte('\n')
+		_, _ = builder.WriteString(formatDFRow(dfLabel(df), count, maxCount, barWidth))
+		_ = builder.WriteByte('\n')
 	}
 
-	builder.WriteString(formatDFRow(dfLabelOther, snap.dfOther, maxCount, barWidth))
+	_, _ = builder.WriteString(formatDFRow(dfLabelOther, snap.dfOther, maxCount, barWidth))
 
 	return builder.String()
 }
@@ -1035,10 +1035,10 @@ func renderStreamPane(snap tuiSnapshot, width, height int) string {
 	// Render newest first by iterating from end backwards.
 	for i := len(snap.stream) - 1; i >= start; i-- {
 		entry := snap.stream[i]
-		builder.WriteString(formatStreamRow(entry, width))
+		_, _ = builder.WriteString(formatStreamRow(entry, width))
 
 		if i > start {
-			builder.WriteByte('\n')
+			_ = builder.WriteByte('\n')
 		}
 	}
 

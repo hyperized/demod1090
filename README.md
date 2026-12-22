@@ -33,6 +33,7 @@ The radio layer (RTL2832U + R860 over usbfs) lives in the external `github.com/h
 ```sh
 make                 # fmt + vet + test (race + cover) — the default
 make lint            # golangci-lint run ./...
+make test-integration # tests behind the integration tag (loopback only)
 make cover           # write coverage.html alongside coverage.out
 make build           # build cmd/demod1090 for the host
 make build-aarch64   # cross-compile cmd/demod1090 for linux/arm64
@@ -41,7 +42,7 @@ make build-aarch64   # cross-compile cmd/demod1090 for linux/arm64
 Integration tests live behind the `integration` build tag and stay out of the default `make test` so they don't fight for ports on developer machines:
 
 ```sh
-go test -race -tags integration ./...
+make test-integration
 ```
 
 Fuzz corpora ship with the repo. Re-running a fuzz target for a fresh corpus:

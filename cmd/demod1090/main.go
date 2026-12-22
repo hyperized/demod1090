@@ -810,7 +810,9 @@ func startBeastServer(ctx context.Context, cfg config, stderr io.Writer) (*beast
 		// startResult ensures we don't exit before that drain
 		// completes — keeping the binary's clean-shutdown
 		// guarantee honest.
-		<-startResult
+		if err := <-startResult; err != nil {
+			_, _ = fmt.Fprintf(stderr, "demod1090: beast-listen: %v\n", err)
+		}
 	}
 
 	return srv, shutdown, 0
