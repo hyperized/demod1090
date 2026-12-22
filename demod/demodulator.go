@@ -198,6 +198,64 @@ func WithErrorCorrection() Option {
 	return func(d *Demodulator) { d.errorCorrection.Store(true) }
 }
 
+// Demodulator is the DSP pipeline: feed it interleaved IQ bytes
+// via Process, receive validated Mode S frames in return. One
+// Demodulator per consumer; not safe to use concurrently for
+// Process calls.
+//
+// The behaviour-toggle fields (errorCorrection, permissivePreamble)
+// and the preambleCandidates counter are atomic, so an operator
+// goroutine can flip flags or read the counter while another
+// goroutine is in Process — this is exactly the cmd/demod1090
+// TUI's pattern (input goroutine drives toggles; sampler
+// goroutine drives Process). Doc-stable invariant: Process
+// itself remains single-writer.
+//
+// magBuf is reused across Process calls to avoid per-call
+// allocation; a long-running session ends up with a buffer
+// roughly the size of the largest IQ chunk it ever sees.
+// frameBuf is a scratch buffer the multi-phase decoder writes
+// into per phase — sized for a long frame so short frames also
+// fit, and never escapes Process (callers receive a freshly
+// allocated copy in Frame.Bytes).
+type Demodulator struct {
+	sampleRateHz  uint32
+	sampleCounter int64
+
+	magBuf   []uint16
+	frameBuf [LongFrameBytes]byte
+
+	errorCorrection         atomic.Bool
+	permissivePreamble      atomic.Bool
+	permissivePreambleRatio atomic.Uint32
+	matchedPreamble         atomic.Bool
+	matchedPreambleRatio    atomic.Uint32
+	phaseDecodeWorkers      atomic.Int32
+	preambleCandidates      atomic.Uint64
+	icaos                   *icaoCache
+}
+
+// New builds a Demodulator with the given options. Defaults:
+// sample rate 2.4 MS/s (DefaultSampleRateHz), permissive-preamble
+// ratio DefaultPermissivePreambleRatio (used only when the toggle
+// is on), phase-decode workers = runtime.NumCPU().
+func New(opts ...Option) *Demodulator {
+	demod := &Demodulator{
+		sampleRateHz: DefaultSampleRateHz,
+		icaos:        newICAOCache(icaoCacheCapacity),
+	}
+	demod.permissivePreambleRatio.Store(DefaultPermissivePreambleRatio)
+	demod.matchedPreambleRatio.Store(DefaultMatchedPreambleRatio)
+	//nolint:gosec // NumCPU returns a positive int well below int32 max.
+	demod.phaseDecodeWorkers.Store(int32(runtime.NumCPU()))
+
+	for _, opt := range opts {
+		opt(demod)
+	}
+
+	return demod
+}
+
 // SetPermissivePreamble flips the permissive-preamble toggle at
 // runtime. Safe to call from any goroutine concurrently with
 // Process — the underlying field is atomic. Useful for TUIs that
@@ -285,64 +343,6 @@ func (d *Demodulator) ErrorCorrection() bool {
 // Atomic read; safe from any goroutine.
 func (d *Demodulator) PreambleCandidates() uint64 {
 	return d.preambleCandidates.Load()
-}
-
-// Demodulator is the DSP pipeline: feed it interleaved IQ bytes
-// via Process, receive validated Mode S frames in return. One
-// Demodulator per consumer; not safe to use concurrently for
-// Process calls.
-//
-// The behaviour-toggle fields (errorCorrection, permissivePreamble)
-// and the preambleCandidates counter are atomic, so an operator
-// goroutine can flip flags or read the counter while another
-// goroutine is in Process — this is exactly the cmd/demod1090
-// TUI's pattern (input goroutine drives toggles; sampler
-// goroutine drives Process). Doc-stable invariant: Process
-// itself remains single-writer.
-//
-// magBuf is reused across Process calls to avoid per-call
-// allocation; a long-running session ends up with a buffer
-// roughly the size of the largest IQ chunk it ever sees.
-// frameBuf is a scratch buffer the multi-phase decoder writes
-// into per phase — sized for a long frame so short frames also
-// fit, and never escapes Process (callers receive a freshly
-// allocated copy in Frame.Bytes).
-type Demodulator struct {
-	sampleRateHz  uint32
-	sampleCounter int64
-
-	magBuf   []uint16
-	frameBuf [LongFrameBytes]byte
-
-	errorCorrection         atomic.Bool
-	permissivePreamble      atomic.Bool
-	permissivePreambleRatio atomic.Uint32
-	matchedPreamble         atomic.Bool
-	matchedPreambleRatio    atomic.Uint32
-	phaseDecodeWorkers      atomic.Int32
-	preambleCandidates      atomic.Uint64
-	icaos                   *icaoCache
-}
-
-// New builds a Demodulator with the given options. Defaults:
-// sample rate 2.4 MS/s (DefaultSampleRateHz), permissive-preamble
-// ratio DefaultPermissivePreambleRatio (used only when the toggle
-// is on), phase-decode workers = runtime.NumCPU().
-func New(opts ...Option) *Demodulator {
-	demod := &Demodulator{
-		sampleRateHz: DefaultSampleRateHz,
-		icaos:        newICAOCache(icaoCacheCapacity),
-	}
-	demod.permissivePreambleRatio.Store(DefaultPermissivePreambleRatio)
-	demod.matchedPreambleRatio.Store(DefaultMatchedPreambleRatio)
-	//nolint:gosec // NumCPU returns a positive int well below int32 max.
-	demod.phaseDecodeWorkers.Store(int32(runtime.NumCPU()))
-
-	for _, opt := range opts {
-		opt(demod)
-	}
-
-	return demod
 }
 
 // SampleRateHz reports the configured sample rate. Useful for

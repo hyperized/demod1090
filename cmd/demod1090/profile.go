@@ -32,7 +32,7 @@ func startCPUProfile(path string) (func(), error) {
 		pprof.StopCPUProfile()
 
 		if cerr := file.Close(); cerr != nil {
-			fmt.Fprintf(os.Stderr, "demod1090: close cpuprofile: %v\n", cerr)
+			_, _ = fmt.Fprintf(os.Stderr, "demod1090: close cpuprofile: %v\n", cerr)
 		}
 	}
 
