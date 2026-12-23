@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hyperized/demod1090/demod"
@@ -703,6 +705,7 @@ type autoTuneFakeGain struct {
 
 	model      *tuiModel
 	yieldByLNA map[uint8]uint64
+	bumps      sync.WaitGroup
 }
 
 func (g *autoTuneFakeGain) SetLNAGain(step uint8) error {
@@ -719,7 +722,7 @@ func (g *autoTuneFakeGain) SetLNAGain(step uint8) error {
 	// window — the walker snapshots df17Valid after settleDelay
 	// (1 ms in fastAutoTuneConfig) and again after measureWindow
 	// (5 ms later), so wait 2 ms then bump to land in the window.
-	go func() {
+	g.bumps.Go(func() {
 		time.Sleep(2 * time.Millisecond) //nolint:mnd // test-fixture timing tied to fastAutoTuneConfig.
 
 		for range bump {
@@ -730,7 +733,7 @@ func (g *autoTuneFakeGain) SetLNAGain(step uint8) error {
 				Bytes:    []byte{0x8d, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 			})
 		}
-	}()
+	})
 
 	return nil
 }
@@ -749,7 +752,12 @@ func TestRunAutoTunePicksLNAWithHighestYield(t *testing.T) {
 		},
 	}
 
-	runAutoTune(t.Context(), gain, model, fastAutoTuneConfig())
+	// Fake clock: the synthetic frames land at a fixed instant inside
+	// the measurement window instead of racing the scheduler.
+	synctest.Test(t, func(t *testing.T) {
+		runAutoTune(t.Context(), gain, model, fastAutoTuneConfig())
+		gain.bumps.Wait()
+	})
 
 	snap := model.snapshot()
 	if !snap.autoTune.completed {
@@ -1116,6 +1124,7 @@ type sweepFakeGain struct {
 
 	model      *tuiModel
 	yieldByXYZ map[[3]uint8]uint64
+	bumps      sync.WaitGroup
 }
 
 func (g *sweepFakeGain) SetLNAGain(step uint8) error {
@@ -1139,7 +1148,7 @@ func (g *sweepFakeGain) SetVGAGain(step uint8) error {
 		return nil
 	}
 
-	go func() {
+	g.bumps.Go(func() {
 		time.Sleep(2 * time.Millisecond) //nolint:mnd // test-fixture timing tied to fastSweepConfig.
 
 		for range bump {
@@ -1150,7 +1159,7 @@ func (g *sweepFakeGain) SetVGAGain(step uint8) error {
 				Bytes:    []byte{0x8d, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 			})
 		}
-	}()
+	})
 
 	return nil
 }
@@ -1175,7 +1184,12 @@ func TestRunSweepPicksHighestYieldCell(t *testing.T) {
 		},
 	}
 
-	runSweep(t.Context(), gain, model, fastSweepConfig())
+	// Fake clock: the synthetic frames land at a fixed instant inside
+	// the measurement window instead of racing the scheduler.
+	synctest.Test(t, func(t *testing.T) {
+		runSweep(t.Context(), gain, model, fastSweepConfig())
+		gain.bumps.Wait()
+	})
 
 	snap := model.snapshot()
 	if !snap.sweep.completed {
